@@ -1676,33 +1676,26 @@ class CommitMsgHook(unittest.TestCase):
 		self.assertEqual(out.returncode, 1, out.stderr)
 		self.assertIn("wrapped", out.stderr)
 
-	# The vendor check's spared names had no test at all until 2026-09-05,
-	# when a fourth was added: three exemptions had been argued into the
-	# hook one incident at a time and nothing held any of them. These cover
-	# the four together with the refusals they must not have widened,
-	# because an exemption is only safe in company -- each case below
-	# passes against a hook that spares everything, and only the refusals
-	# say the scrub is still narrow.
+	# Since 2026-12-13 the vendor check gates on the shape of attribution,
+	# not the word, and tool/test_commit_msg.py holds the cases. These two
+	# stay as the control pair the gate's own suite carries: names pass, a
+	# credit does not.
 
-	def test_the_spared_names_pass(self) -> None:
-		"""All four, in one message. `claude-<digits>` is the per-uid
-		scratch directory under /tmp: a commit saying which directory
-		held eleven gigabytes could not name it before this."""
+	def test_names_containing_the_vendor_word_pass(self) -> None:
 		for name in (".claude/settings.json", "CLAUDE.md",
 		             "claude-guidelines", "/tmp/claude-1001",
-		             "claude-1000 and claude-1001 both"):
+		             "claude -r", "/home/claude"):
 			out = self.run_hook("core: a change\n\nit names %s here.\n"
 			                    % name)
 			self.assertEqual(out.returncode, 0,
 			                 "%s was refused: %s" % (name, out.stderr))
 
-	def test_the_bare_vendor_word_is_still_refused(self) -> None:
-		"""The control. Every case above passes against a hook whose
-		scrub forgives everything, so without this the suite would go on
-		passing after the check had been widened into uselessness."""
+	def test_a_credit_to_the_vendor_is_refused(self) -> None:
+		"""The control: every case above passes against a hook that
+		checks nothing."""
 		out = self.run_hook("core: a change\n\nclaude wrote this bit.\n")
 		self.assertEqual(out.returncode, 1, out.stderr)
-		self.assertIn("tooling reference", out.stderr)
+		self.assertIn("credits a generator", out.stderr)
 
 	def test_a_persons_trailer_is_accepted(self) -> None:
 		"""The boundary the vendor cases cannot show, reported by beerssh
