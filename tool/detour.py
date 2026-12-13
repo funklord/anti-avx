@@ -15108,6 +15108,17 @@ def add_section(data, name, payload, flags):
 	raw = payload + b"\0" * (align(len(payload), file_alignment) - len(payload))
 
 	image = bytearray(data)
+	# **A certificate pointer that names nothing in this file is cleared**
+	# before the file grows under it. Steamless truncates Starfield and
+	# leaves its security directory at 0x61b8048, past the input's end, so
+	# the appended sections put it inside `.avxsse` and `header_problems`
+	# read code as a certificate table. A real one lies inside the file and
+	# everything appended goes after it. Finding 388.
+	if struct.unpack_from("<I", data, opt + 108)[0] > SECURITY_DIRECTORY:
+		where = opt + 112 + SECURITY_DIRECTORY * 8
+		offset, size = struct.unpack_from("<II", data, where)
+		if offset and size and offset + size > len(data):
+			struct.pack_into("<II", image, where, 0, 0)
 	image.extend(b"\0" * (raddr - len(image)))
 	image.extend(raw)
 

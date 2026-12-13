@@ -14223,6 +14223,14 @@ refused coreclr.dll for it pointing outside every section. It is now checked as 
 range clear of every section's raw data. With both, coreclr rewrites 7,189 -> 2,303 and
 passes `verify`.
 
+**And Starfield's own certificate pointer was stale, which only the new check could
+see.** Steamless truncates the executable and leaves the security directory at
+`0x61b8048`, past the input's end (`0x6181860`). `add_section` appends after the end,
+so the rewrite put `.avxsse` under that offset: a pointer to code read as a certificate
+table. Read as an RVA it had landed in some section and passed. `add_section` now clears
+a certificate directory that names no bytes of its input before the file grows; a real
+one lies inside the file and everything appended goes after it.
+
 ### Finding 387 -- a full header grows, and an empty callback array gets one of its own
 
 **Rewriting the DLLs Starfield ships found two faults the game itself never showed.**
