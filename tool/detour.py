@@ -19924,6 +19924,14 @@ def rescue_seat(entries, i, start, reach, taken):
 		other = entries[j]
 		if other[0] >= start + reach:
 			break
+		# **Never a hammock.** Its re-aimed jumps and its stub's labels
+		# are keyed by its own window's start, and seated as a passenger
+		# it has no window: the jumps were never re-aimed and went on
+		# naming a target now inside this window. Medieval Dynasty's
+		# `jmp` at 0x1404ec0ab landed in the middle of a `nopl` that way,
+		# and `verify` refused the image. Finding 388.
+		if HAMMOCK.get(other[0]) or HAMMOCK_FORWARD.get(other[0]):
+			continue
 		following = other[7]
 		borrowed = None
 		if other[8] is not None:

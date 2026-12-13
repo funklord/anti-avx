@@ -14392,6 +14392,19 @@ more. The image holds 155,018 EVEX instructions and 322 `cpuid`/`xgetbv` sites i
 functions, so like Satisfactory's DLL it carries other targets beside the baseline;
 what the 88,641 are was not read.
 
+`Medieval_Dynasty-Win64-Shipping.exe` (78 MB, 385,529 VEX) failed `verify` on a `jmp`
+at `0x1404ec0ab` whose target, `0x1404eb8a7`, now lay inside a placed window, in the
+middle of a `nopl`: a real miscompile, caught. The target is a backward hammock's site
+(Finding 336), whose window at `0x1404eb8a2` reaches back to hold it and plans to
+re-aim the `jmp` -- recorded under that window's start. But the short site just
+before it, `0x1404eb89e`, had no window, and `rescue_seat` (Finding 183) seated the
+whole hammock as its passenger. The hammock's window was gone, `reaimed_jumps` was
+asked about `0x1404eb89e` and knew nothing, and the `jmp` was never re-aimed.
+`rescue_seat` now never seats a hammock, backward or forward. Medieval Dynasty then
+passes `verify`, 385,529 -> 181,403 VEX: the `jmp` lands on `0x1404eb8a7`'s own
+instruction, which stays VEX -- the window at `0x1404eb89e` takes the `vmulps` before
+it, so the hammock no longer fits -- one survivor more for an image that is correct.
+
 ### Finding 387 -- a full header grows, and an empty callback array gets one of its own
 
 **Rewriting the DLLs Starfield ships found two faults the game itself never showed.**
