@@ -14217,6 +14217,12 @@ Finding 263 found the same door for the FMA family and shut it for that family o
 Starfield never put a no-legacy mnemonic in that shape, and its default build is
 byte-identical to `build/Starfield-default.exe` with these changes.
 
+**The certificate table was read as an RVA.** Data directory 4 is the one addressed by
+file offset, lying past every section where nothing maps it, and `header_problems`
+refused coreclr.dll for it pointing outside every section. It is now checked as a file
+range clear of every section's raw data. With both, coreclr rewrites 7,189 -> 2,303 and
+passes `verify`.
+
 ### Finding 387 -- a full header grows, and an empty callback array gets one of its own
 
 **Rewriting the DLLs Starfield ships found two faults the game itself never showed.**

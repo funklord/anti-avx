@@ -14679,6 +14679,17 @@ def header_problems(data):
 		out.append("the entry point is not inside any section")
 	for i in range(struct.unpack_from("<I", data, opt + 108)[0]):
 		rva, size = struct.unpack_from("<II", data, opt + 112 + i * 8)
+		if i == 4:
+			# **The certificate table is addressed by file offset**, the
+			# one directory that is, and lies past every section's raw
+			# data where it is not mapped at all. coreclr.dll carries one,
+			# and reading it as an RVA refused the image.
+			if rva and size and (rva + size > len(data) or any(
+					r < rva + size and rva < r + rs
+					for _va, _vs, r, rs, _n in sections if rs)):
+				out.append("the certificate table is not a file range "
+				           "clear of every section's raw data")
+			continue
 		if rva and size and not inside(rva):
 			out.append(f"data directory {i} points outside every section")
 	return out
