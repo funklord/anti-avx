@@ -14289,6 +14289,25 @@ detours against 202,983 and 519,620 in place against 519,618, `verify` passes, a
 against 30 -- two sites more lowered, which this did not set out to do and has not
 named.
 
+**A shift by a count in an xmm register is a shape of its own.** What EOSSDK keeps is
+not spread thin: 2,426 of its 6,684 survivors are `vpsrad %xmmC,%ymmS,%ymmD`, and
+`span_operand_shape` had nothing for an xmm beside two ymm. Finding 383 refused the
+memory-count form of `SHIFT_BY_OPERAND` because a lane-wise split would read the upper
+half's count from `mem+16`; the register form has the same trap and the same answer --
+the one 64-bit count in C's low quadword shifts both halves. `shiftreg` reads S's slot
+and defines D's, like `lanemove`, with one helper: the upper half first, `psrad %xmmC`
+on S's slot in the helper, while C is intact, then the low half in place, saving C in
+the helper first where the copy of S into D would overwrite it. Fixture `shiftreg` in
+`check-shadow-pe` has both, `vpsrad %xmm2,%ymm3,%ymm4` and `vpsrad %xmm5,%ymm3,%ymm5`:
+77, and 29 with `--shadow-regs=off`, where the shifts stay VEX. EOSSDK rewrites 75,235 -> 4,074
+and passes `verify`; no `vpsrad` of the form is left. **But EOSSDK's are almost
+certainly never reached without AVX2**: the function holding the first,
+`0x180d770d8`, is chosen by `test %edx,%edx; cmovne` in a function-pointer table built
+at `0x180bbd2c1`, the shape of a run-time CPU dispatch -- which feature `%edx` carries
+was not read. So the 2,610 sites buy EOSSDK nothing, as Finding 387's DLLs bought
+nothing; what the shape buys is the form itself, which a compiler emits for a shift
+by a loop-invariant count, `x >> n` vectorised, in an image built for AVX2 throughout.
+
 ### Finding 387 -- a full header grows, and an empty callback array gets one of its own
 
 **Rewriting the DLLs Starfield ships found two faults the game itself never showed.**

@@ -6146,6 +6146,19 @@ def span_operand_shape(vex, tail, operands, tracked, mnemonic=None):
 			and len(wide) == 2:
 		return ("lanemove", canonical_ymm(fields[1]),
 		        canonical_ymm(fields[0]))
+	# **A shift by a count in an xmm register.** `vpsrad %xmmC,%ymmS,%ymmD`
+	# shifts both halves of S by the one 64-bit count in C's low quadword,
+	# so the upper half is S's slot shifted by C itself -- not C's upper
+	# half, as a lane-wise second source would be read. The count is read
+	# from the encoding where it is emitted, and kept out of the shape so
+	# it is not given a slot. EOSSDK-Win64-Shipping.dll (CryoFall) keeps
+	# 2,426 `vpsrad` of this form. Finding 388.
+	if SHADOW_REGS_RULE == SHADOW_REGS_ALL \
+			and mnemonic in SHIFT_BY_OPERAND and len(fields) == 3 \
+			and fields[0].startswith("%xmm") and len(wide) == 2 \
+			and fields[1].startswith("%ymm"):
+		return ("shiftreg", canonical_ymm(fields[2]),
+		        canonical_ymm(fields[1]))
 	# **A mask extractor reads a ymm and writes a GPR**, so it is neither a
 	# move nor arithmetic and fell past every branch here into None. The
 	# upper half is in a slot like any other and the two results combine
@@ -6369,7 +6382,8 @@ def span_entries(members, instructions, slots, scope, plain):
 			                                      "permil", "regmove",
 			                                      "lanemove", "lanemem",
 			                                      "immreg", "immreg3",
-			                                      "blendv", "lanealias"):
+			                                      "blendv", "lanealias",
+			                                      "shiftreg"):
 				second = slot_for(slots, shape[2])
 			# `lanereg3` reads TWO slots and writes a third, so the first
 			# source's is resolved here too. `build_stub` has no operand
@@ -7870,6 +7884,35 @@ def lower_ymm_span(entries, base, helper, at, pool, block=None,
 				return refuse("widen low half cannot be narrowed")
 			body += low
 			continue
+		if what == "shiftreg":
+			# **The upper half first, while the count is intact**: the low
+			# half may copy S into D, and D can be the count. The count
+			# is the instruction's r/m, an xmm whose low quadword the
+			# legacy form reads exactly as the VEX one does. See the shape
+			# in `span_operand_shape`.
+			if second is None:
+				return refuse("shiftreg source is in no slot")
+			if helper is None:
+				return refuse("shiftreg wants a helper")
+			count = (vex["B"] << 3) | (tail[1] & 7)
+			low_dst = scratch_finder.xmm_numbers(shape[1])[0]
+			low_src = scratch_finder.xmm_numbers(shape[2])[0]
+			if helper == count:
+				return refuse("shiftreg helper is the count")
+			opcode = b"\x0f" + tail[:1]
+			body += span_slot_move(helper, False, base, second, block,
+			                       at + len(body))
+			body += encode_rr(0x66, opcode, helper, count)
+			body += span_slot_move(helper, True, base, slot, block,
+			                       at + len(body))
+			by = count
+			if low_dst != low_src:
+				if count == low_dst:
+					body += encode_movaps(helper, count)
+					by = helper
+				body += encode_movaps(low_dst, low_src)
+			body += encode_rr(0x66, opcode, low_dst, by)
+			continue
 		if what == "lanemove":
 			# **One source, and the destination's upper half is wholly
 			# overwritten** -- so unlike `lanereg` there is nothing to
@@ -8484,7 +8527,7 @@ def region_members(instructions, first, last, reasons=None):
 				                   and shadow_index(register) is not None
 				                   else len(slots))
 			defined.add(register)
-		elif what in ("regmove", "lanemove"):
+		elif what in ("regmove", "lanemove", "shiftreg"):
 			# Reads the source's upper half and defines the destination's.
 			if shape[2] not in defined:
 				return refuse(f"{what} source from outside the region")

@@ -2418,6 +2418,56 @@ tls_directory:
 """)
 
 
+# **A shift by a count in an xmm register**, both halves by the one count:
+# `vpsrad %xmm2,%ymm3,%ymm4`, then the count in the destination itself,
+# `vpsrad %xmm5,%ymm3,%ymm5`, where copying S into D first would destroy
+# it. -64>>4 + 256>>4 + -64>>2 + 256>>2 = -4 + 16 - 16 + 64 = 60, and 17
+# makes 77. A lost upper half scores 0 for its lane. Finding 388.
+PROGRAMS["shiftreg"] = (77, """
+	.text
+	.globl _start
+_start:
+	subq	$40, %rsp
+	vmovdqu	ints(%rip), %ymm3
+	movl	$4, %eax
+	movd	%eax, %xmm2
+	vpsrad	%xmm2, %ymm3, %ymm4
+	movl	$2, %eax
+	movd	%eax, %xmm5
+	vpsrad	%xmm5, %ymm3, %ymm5
+	vextractf128 $1, %ymm4, %xmm0
+	vextractf128 $1, %ymm5, %xmm1
+	vmovd	%xmm4, %eax
+	vmovd	%xmm0, %ecx
+	addl	%ecx, %eax
+	vmovd	%xmm5, %ecx
+	addl	%ecx, %eax
+	vmovd	%xmm1, %ecx
+	addl	%ecx, %eax
+	addl	$17, %eax
+	vzeroupper
+	addq	$40, %rsp
+	ret
+func_end:
+	.p2align 5
+ints:	.long	-64, 1, 1, 1, 256, 1, 1, 1
+	.p2align 4
+tls_raw:
+	.long	0x55667788, 0x11223344
+	.long	0, 0
+tls_raw_end:
+tls_index:
+	.long	0
+	.long	0
+tls_callbacks:
+	.quad	0
+	.p2align 3
+tls_directory:
+	.quad	0, 0, 0, 0
+	.long	0, 0
+""")
+
+
 # **`unaligned256` with one register to spare.** xmm0, xmm3 and xmm4 are
 # live across the site, so the upper half has its helper and no second
 # one to load the misaligned operand through, and `parked_high` parks it
