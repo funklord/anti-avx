@@ -5547,6 +5547,14 @@ SLOT_SHAPES = ("extract", "extractmem", "insert", "insertmem", "perm2",
                "bcastmem", "bcastreg", "permmem", "permil", "regmove",
                "lanemove", "lanemem")
 
+# **The slot shape that is narrowed all the same.** `lanemem` copies src1
+# into the destination and then emits the instruction one width down, so
+# it exempts nothing from NO_LEGACY_FORM: in coreclr.dll a 256-bit
+# `vpmaskmovd (%rcx),%ymm5,%ymm2` came out as `66 0f 38 8c d0`, which
+# decodes to nothing, and `verify` refused the image. Only the FMA emitter,
+# which does not narrow, takes a no-legacy mnemonic in this shape.
+NARROWED_SLOT_SHAPES = frozenset(("lanemem",))
+
 # **A 256-bit register-to-register move, which is not arithmetic.** The
 # refusal bucket called "a register-to-register move" holds three different
 # things and only these are moves: 53 `vmovups`, 12 `vmovdqu` and 6
@@ -6873,6 +6881,7 @@ def lower_ymm_span(entries, base, helper, at, pool, block=None,
 		            and shape[0] in FMA_SPAN_SHAPES)
 		if mnemonic in NO_LEGACY_FORM and not fma_span and (
 				shape[0] not in SLOT_SHAPES
+				or shape[0] in NARROWED_SLOT_SHAPES
 				or mnemonic in FMA_FORMS):
 			# Narrowing this would emit bytes that decode to nothing. See
 			# NO_LEGACY_FORM. Finding 205. The two lane shapes are the
@@ -9190,6 +9199,7 @@ def unit_candidate(instructions, plain, index, blocked, home,
 	            and shape[0] in FMA_SPAN_SHAPES)
 	if mnemonic in NO_LEGACY_FORM and not fma_span and (
 			shape[0] not in SLOT_SHAPES
+			or shape[0] in NARROWED_SLOT_SHAPES
 			or mnemonic in FMA_FORMS):
 		return refuse(f"{mnemonic} has no legacy encoding")
 	what, register = shape[0], shape[1]

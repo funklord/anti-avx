@@ -14206,6 +14206,17 @@ image the tool had seen held its feature tests in framed functions, so nothing h
 exercised the case. nacl64 then rewrites 8,901 -> 4,192 and passes `verify`; what is
 left is not yet read for gating.
 
+**`lanemem` let a no-legacy mnemonic through.** `coreclr.dll`'s
+`vpmaskmovd (%rcx),%ymm5,%ymm2` came out as `66 0f 38 8c d0`, which decodes to nothing,
+and verify refused 74 such byte sequences. The 15 "stub clobbers %rax" failures beside
+them were the same bytes misread as `adc ...,%eax`, and went with them. `SLOT_SHAPES`
+exempts its shapes from `NO_LEGACY_FORM` because they are emitted as slot moves -- but
+`lanemem` copies src1 into the destination and then narrows, so it exempts nothing.
+Finding 263 found the same door for the FMA family and shut it for that family only;
+`NARROWED_SLOT_SHAPES` now shuts it for `lanemem` whatever the mnemonic, at both guards.
+Starfield never put a no-legacy mnemonic in that shape, and its default build is
+byte-identical to `build/Starfield-default.exe` with these changes.
+
 ### Finding 387 -- a full header grows, and an empty callback array gets one of its own
 
 **Rewriting the DLLs Starfield ships found two faults the game itself never showed.**
