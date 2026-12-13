@@ -3891,6 +3891,42 @@ val:	.float	46.5, 62.0
 """)
 
 
+# **A feature test in a leaf.** `cpuid` in a function with no `.pdata`
+# entry, as MSVC writes a leaf and as nacl64.exe (EXCALIBURIAN!!) keeps its
+# AVX2 test. `isa_guard` filed the site under no span and `verify` died
+# sorting it, so the image was refused whole. The span is the leaf, bounded
+# by the padding after its `ret`; the two VEX sites lower in place, so only
+# VEX differs inside it. 38.5 doubled is 77.
+PROGRAMS["leafcpuid"] = (77, """
+	.text
+	.globl _start
+_start:
+	subq	$40, %rsp
+	leaq	val(%rip), %rcx
+	call	leaf
+	cvttss2si %xmm0, %eax
+	addq	$40, %rsp
+	ret
+func_end:
+	.p2align 4, 0xcc
+	int3
+	.p2align 4, 0xcc
+leaf:
+	movq	%rbx, %r8
+	movq	%rcx, %r9		/* cpuid writes ecx */
+	movl	$1, %eax
+	cpuid
+	movq	%r8, %rbx
+	vmovss	(%r9), %xmm0
+	vaddss	%xmm0, %xmm0, %xmm0
+	ret
+	.p2align 4, 0xcc
+	int3
+	.p2align 4, 0xcc
+val:	.float	38.5
+""")
+
+
 # **A backward hammock whose site borrows.** `0x141b5758d` in Starfield:
 # `vcomiss; jbe` over a `vdivss` arm, joining on a `vmaxss` whose result
 # replaces its second source, so it needs a scratch -- and with every xmm

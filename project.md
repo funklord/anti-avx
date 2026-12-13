@@ -8,7 +8,7 @@ Static rewriting of x86-64 PE binaries built with a whole-program `/arch:AVX` or
 **Left off (2026-11-19):** the game folder holds the full `--fma=exact` build for a test;
 the holder then wants the faster default back, built at `build/Starfield-default.exe` --
 Finding 384's last paragraph has the swap. Open: whether Findings 385 and 386 hold under
-Windows' loader (Open questions). Latest work: Findings 384 to 387.
+Windows' loader (Open questions). Latest work: Findings 384 to 388.
 
 **Status:** the rewriter works. `tool/detour.py` rewrites **804,923 of 804,948 VEX
 sites -- 99.99%** -- through 202,983 detours, and every `make detour-verify` invariant
@@ -14183,6 +14183,28 @@ number that is easy to compute is not thereby the number the claim needs.
 
 **`make check` was green throughout.** Nothing in the suite exercises a borrowing run with a
 clashing passenger, which is why the fixture had to come from outside it.
+
+### Finding 388 -- three images Starfield never was, and what each refused
+
+**Rewriting real images from other games found three faults, every one stopped by
+`verify` rather than shipped.** The machine's Steam libraries were surveyed with
+`./anti-avx --survey` (2026-12-13); three images carry enough VEX to be worth a rewrite:
+`coreclr.dll` (.NET 6, shipped with CryoFall, 7,189 VEX), `nacl64.exe` (EXCALIBURIAN!!,
+8,901) and `EOSSDK-Win64-Shipping.dll` (CryoFall, 75,235). The larger executables of
+RDR2 and Cyberpunk 2077 carry 0.05% and 0.03% -- not AVX-baseline builds.
+
+**A feature test in a leaf killed `verify`.** `nacl64.exe` keeps its AVX2 test --
+`cpuid` leaves 0, 7 and 1, then `xgetbv` -- in a function with no `.pdata` entry, and a
+bare `xgetbv` reader in another. MSVC writes no RUNTIME_FUNCTION for a leaf. `isa_guard`
+filed both under a span of `None` and died sorting the spans, so the whole image was
+refused with a traceback. A leaf site's span is now the run of code around it, bounded
+by padding after an unconditional transfer or by a RUNTIME_FUNCTION: 4 and 32
+instructions in nacl64, exactly the two leaves. That can cut a leaf with an aligned block
+after a `ret` short -- narrower, never wider. Fixture `leafcpuid` (`check-pe`,
+`check-verify`) died in `verify` before and passes with 8 instructions compared. Every
+image the tool had seen held its feature tests in framed functions, so nothing had
+exercised the case. nacl64 then rewrites 8,901 -> 4,192 and passes `verify`; what is
+left is not yet read for gating.
 
 ### Finding 387 -- a full header grows, and an empty callback array gets one of its own
 

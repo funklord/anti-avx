@@ -159,20 +159,55 @@ def enclosing(pdata, begins, address, base):
 	return (begin, end) if begin <= rva < end else None
 
 
+# **A leaf function has no RUNTIME_FUNCTION**, since it moves no stack and
+# saves no register, and MSVC emits none for it. nacl64.exe (EXCALIBURIAN!!)
+# keeps its AVX2 test in one -- `cpuid` leaves 0, 7 and 1, then `xgetbv` --
+# and its bare `xgetbv` reader in another, and the sweep put both under a
+# span of None and died sorting it. Such a site's span is the run of code
+# around it, bounded by padding that follows an unconditional transfer, or
+# by a RUNTIME_FUNCTION. That can cut a leaf with an aligned block after a
+# `ret` short, which narrows the comparison; it never widens it past code
+# that cannot fall into the site.
+TRANSFERS = ("ret", "repz", "rep", "jmp", "ud2")
+
+
+def is_padding(text):
+	"""`int3` or a nop of any spelling objdump gives one."""
+	words = text.split()
+	if not words:
+		return False
+	if words[0] in ("int3", "data16", "cs"):
+		return words[0] != "cs" or "nop" in text
+	return words[0].startswith("nop") or text.startswith("xchg   %ax,%ax")
+
+
 def scan(original, listing, base):
 	"""One streaming pass over the listing.
 
 	Returns the feature sites, the EVEX instructions, and every instruction
 	that lies inside a guard span -- a guard span being the RUNTIME_FUNCTION
-	holding a feature site. The spans are not known until the sites are, so
-	this keeps the instructions of every function that turns out to hold one
-	by remembering the function currently being walked and dropping it again
-	the moment it ends without a site in it.
+	holding a feature site, or for a site in a leaf function, the stretch
+	described at `TRANSFERS`. The spans are not known until the sites are,
+	so this keeps the instructions of every function that turns out to hold
+	one by remembering the function currently being walked and dropping it
+	again the moment it ends without a site in it.
 	"""
 	pdata = detour.existing_pdata(original)
 	begins = [begin for begin, _end, _unwind in pdata]
 	sites, evex, spans = [], [], {}
 	current, held, has_site = None, [], False
+	# The leaf stretch being walked outside every RUNTIME_FUNCTION.
+	leaf, leaf_site, closed = [], [], False
+
+	def close_leaf():
+		if leaf_site:
+			span = (leaf[0][0], leaf[-1][0] + len(leaf[-1][1]))
+			spans[span] = list(leaf)
+			for index in leaf_site:
+				sites[index] = sites[index][:2] + (span,)
+		leaf.clear()
+		leaf_site.clear()
+
 	for address, encoding, text in listing_instructions(listing):
 		if text is None:
 			# Bytes objdump could not decode. They are still bytes of the
@@ -185,17 +220,30 @@ def scan(original, listing, base):
 			current = ((base + found[0], base + found[1])
 			           if found else None)
 			held, has_site = [], False
+			if current is not None:
+				close_leaf()
+				# A function's end bounds a leaf as a `ret` does.
+				closed = True
 		if current is not None:
 			held.append((address, encoding, text))
+		elif closed and is_padding(text):
+			close_leaf()
+		else:
+			leaf.append((address, encoding, text))
+			closed = text.split()[:1] and text.split()[0] in TRANSFERS
 		if encoding[:1] == b"\x62" and text and not text.startswith("(bad)"):
 			evex.append((address, encoding, text))
 		name = FEATURE_OPCODES.get(encoding[:2]) or \
 			FEATURE_OPCODES.get(encoding[:3])
 		if name and text and text.split()[:1] == [name]:
 			sites.append((address, name, current))
-			has_site = True
+			if current is not None:
+				has_site = True
+			else:
+				leaf_site.append(len(sites) - 1)
 	if has_site:
 		spans[current] = held
+	close_leaf()
 	return sites, evex, spans
 
 
@@ -329,9 +377,11 @@ def check(original_path, patched_path, listing):
 		      file=sys.stderr)
 	problems += len(changed)
 	if not changed:
+		# The misdecodes are Starfield's; another image has none of them.
+		known_bad = len(EVEX_MISDECODES) if known else 0
 		print(f"isa_guard: all {len(evex)} EVEX-prefixed instructions "
-		      f"byte-identical ({len(evex) - len(EVEX_MISDECODES)} real, "
-		      f"{len(EVEX_MISDECODES)} known misdecodes)")
+		      f"byte-identical ({len(evex) - known_bad} real, "
+		      f"{known_bad} known misdecodes)")
 
 	# The consumers, which hold no cpuid and so cannot be discovered.
 	for low, high, digest, why in (CONSUMERS if known else []):
