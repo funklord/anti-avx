@@ -20811,6 +20811,25 @@ def apply_all(binary, listing, output):
 		if CLOSE_SPLIT_RULE and closed is not None and closed < length:
 			pieces = [(begin, begin + closed, prologue),
 			          (begin + closed, end, 0)]
+		# **And what precedes the borrow, where it is past byte 255.** The
+		# offset its allocation completes at is one byte of `UNWIND_INFO`,
+		# and EVERSPACE 2 has a stub that runs more than 255 bytes of
+		# passengers before it borrows; `stub_unwind` died packing it. The
+		# record is split at the borrow's `lea`, the part before it with no
+		# allocation -- the stack is untouched there -- and the part from
+		# it with the allocation five bytes in, as any other. Finding 388.
+		first_begin, first_end, first_prologue = pieces[0]
+		if first_prologue > 255:
+			at_open = stub_address - stub_base + first_prologue \
+				- len(STACK_OPEN)
+			if bytes(blob[at_open:at_open + len(STACK_OPEN)]) != STACK_OPEN:
+				raise SystemExit(
+					f"apply: the stub at 0x{stub_address:x} borrows at "
+					f"byte {first_prologue} and no stack-opening `lea` "
+					f"ends there")
+			cut = first_begin + first_prologue - len(STACK_OPEN)
+			pieces[:1] = [(first_begin, cut, 0),
+			              (cut, first_end, len(STACK_OPEN))]
 		for piece_begin, piece_end, piece_prologue in pieces:
 			extents.append((piece_begin, piece_end, described))
 			prologues.append(piece_prologue)

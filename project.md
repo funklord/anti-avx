@@ -14373,6 +14373,25 @@ AVX, AVX2 and AVX-512 -- `vmaskmovps` 3,030, `vgatherqps`/`vgatherdps` 1,160, `v
 compilation, which Unreal uses, chosen at run time. Which of them a CPU without AVX
 could select was not read; the strings are stripped, so the dispatch is unnamed.
 
+**EVERSPACE 2 and Medieval Dynasty found three more -- as test material, not as
+targets.** The holder points out (2026-12-13) that every one of these games runs on
+this Xeon X5675 unmodified. So all their VEX is behind a CPU dispatch with an SSE path
+beside it, as the EVEX counts and `cpuid` sites below say, and rewriting them buys a
+player nothing; the VEX share the survey ranks by does not tell a baseline build from a
+multi-target one. What they are worth is what they broke, which an image that does
+need the rewrite would break the same way. `ES2-Win64-Shipping.exe` (160 MB, 1,062,676 VEX, 3.51%) died in
+`stub_unwind` after two hours of `apply`: a stub runs more than 255 bytes of
+passengers before it borrows the stack, and the offset its allocation completes at is
+one byte of `UNWIND_INFO`. Such a stub's record is now split at the borrow's `lea`, the
+part before it with no allocation -- the stack is untouched there -- and the part from
+it with the allocation five bytes in, after checking those five bytes are
+`STACK_OPEN`. With it the apply completes: 333,827 detours, 232,868 in place, in 105 minutes; and
+`verify` passes, 1,062,675 -> 88,641 VEX, every stub instruction running with the stack
+its record describes across 336,176 records and no stub operand on program data, in 108
+more. The image holds 155,018 EVEX instructions and 322 `cpuid`/`xgetbv` sites in 80
+functions, so like Satisfactory's DLL it carries other targets beside the baseline;
+what the 88,641 are was not read.
+
 ### Finding 387 -- a full header grows, and an empty callback array gets one of its own
 
 **Rewriting the DLLs Starfield ships found two faults the game itself never showed.**
