@@ -14231,6 +14231,24 @@ table. Read as an RVA it had landed in some section and passed. `add_section` no
 a certificate directory that names no bytes of its input before the file grows; a real
 one lies inside the file and everything appended goes after it.
 
+**A backward unit window asked about the wrong bytes.** `EOSSDK-Win64-Shipping.dll`
+(CryoFall, 75,235 VEX) left one failure in `verify`: the stub at `0x180e8e941` re-emits
+the instruction it swallowed, `lea (%rdx,%r9,2),%rdx`, then takes `%r9` for the block.
+`unit_candidate` asked `window_gpr_free` and `window_borrow` from the SITE with the
+window's length, and a backward window starts one instruction earlier -- so both
+covered the window shifted forward, missing the instruction it swallowed and taking
+bytes past its end. Harmless here, since the `lea` reads `%r9` before the stub writes
+it and nothing reads it after; not harmless in general, and the emitter's own rule
+says a register named anywhere in the window is not free. Both ask from
+`window_start` now, and EOSSDK passes `verify`: 75,235 -> 6,684 VEX, 1,895 of what is
+left VEX-encoded BMI (`rorx`, `mulx`, `shlx`, `andn`...) that has no SSE form; whether
+those are behind a CPU test is not yet read. The neighbour guard in the same function had
+`lanemem`'s door open too, and is shut with the other two -- leaving the FMA span
+forms through, as they do. Shut first without that exemption, it stopped a 12-member
+window at `mingw-fma-wide`'s `vfmadd213ps -0x20(%rcx)`, the `vfmsubadd231ps` after it
+went unlowered for want of a second helper, and `check-mingw`'s 256-bit build died on
+it; `check-shadow-pe` and `make check` had passed.
+
 ### Finding 387 -- a full header grows, and an empty callback array gets one of its own
 
 **Rewriting the DLLs Starfield ships found two faults the game itself never showed.**

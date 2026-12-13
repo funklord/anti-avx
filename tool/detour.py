@@ -9362,7 +9362,10 @@ def unit_candidate(instructions, plain, index, blocked, home,
 				             + (span_shape_name(nxt_encoding, nxt_operands)
 				                or "?"))
 			elif nxt_mnemonic in NO_LEGACY_FORM \
-					and nxt_shape[0] not in SLOT_SHAPES:
+					and not (nxt_mnemonic in FMA_SPAN_FORMS
+					         and nxt_shape[0] in FMA_SPAN_SHAPES) \
+					and (nxt_shape[0] not in SLOT_SHAPES
+					     or nxt_shape[0] in NARROWED_SLOT_SHAPES):
 				stop = "neighbour " + nxt_mnemonic + " has no legacy form"
 			else:
 				told = take(last, nxt_shape)
@@ -9406,8 +9409,16 @@ def unit_candidate(instructions, plain, index, blocked, home,
 	# touches no memory and sets no flags. Where a second dead register
 	# happens to exist the plain sequence is used, because it is ten bytes
 	# shorter. Finding 247.
-	free = sorted(window_gpr_free(home, address, window), reverse=True)
-	lent = window_borrow(home, address, window)
+	#
+	# **From `window_start`, which a backward window moves.** Asked from
+	# the site, both questions covered the window shifted forward by the
+	# instruction it swallowed: they missed that instruction and asked
+	# about bytes past the window instead. In EOSSDK-Win64-Shipping.dll
+	# (CryoFall) the stub at 0x180e8e941 re-emits `lea (%rdx,%r9,2),%rdx`
+	# and then takes %r9 for the block, and `verify` refused it. Finding
+	# 388.
+	free = sorted(window_gpr_free(home, window_start, window), reverse=True)
+	lent = window_borrow(home, window_start, window)
 	# **The callee home space is 32 bytes and three things may want it**:
 	# the block's two GPR saves at 8 bytes each, the mover's one, and a
 	# borrowed non-volatile xmm at 16. Handing out fixed offsets worked
