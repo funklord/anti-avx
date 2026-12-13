@@ -14330,6 +14330,24 @@ was not read. So the 2,610 sites buy EOSSDK nothing, as Finding 387's DLLs bough
 nothing; what the shape buys is the form itself, which a compiler emits for a shift
 by a loop-invariant count, `x >> n` vectorised, in an image built for AVX2 throughout.
 
+**An Unreal image took the tool an hour and then refused, for two reasons.**
+Satisfactory's engine DLL (`FactoryGameSteam-Engine-Win64-Shipping.dll`, 35 MB, 2.85%
+VEX) spent over an hour of `apply` in `reaching_definitions`, measured with a stack
+sampler: a join walks every way in, each way can meet another join, and a loop re-runs
+its ways up to six rounds -- bounded in depth, but a product of fan-outs, and Unreal's
+code is full of switches. Counting the steps of every outermost query: Starfield's
+largest are under 2^16; Satisfactory's run to 2^24, 323 million steps in 30,000
+queries before the run was stopped. `WALK_BUDGET`, 2^17 steps per outermost query and
+a refusal past it, takes Satisfactory's apply to 17 minutes and leaves Starfield's
+build byte-identical. **And then it refused**: `--teb-scratch=auto`, the default,
+has its callback call `TlsAlloc`, `GetCurrentProcess` and `TerminateProcess` through
+the image's imports, and this DLL imports none of them -- found only after every stub
+was placed. An image missing any of them is now rewritten as under `off`, decided in
+`main` before any mode reads it so `apply` and `verify` agree, and said on stderr.
+Starfield imports all three. With both, the DLL rewrites 172,712 -> 54,032 VEX and
+passes `verify`, in 67 minutes of apply and verify; what the 54,032 are is the next
+question.
+
 ### Finding 387 -- a full header grows, and an empty callback array gets one of its own
 
 **Rewriting the DLLs Starfield ships found two faults the game itself never showed.**

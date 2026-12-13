@@ -1280,6 +1280,8 @@ TEB_TLS_POINTER = 0x58
 # since depends on the slot machinery the TEB route feeds. `--teb-
 # scratch=off` is the A/B. Finding 309.
 TEB_SCRATCH = "auto"
+# What the TEB callback calls through the image's import table.
+TEB_IMPORTS = ("TlsAlloc", "GetCurrentProcess", "TerminateProcess")
 TEB_SCRATCH_BYTES = 16
 
 # **`auto` asks the process for the bytes instead of naming them.** The
@@ -10411,6 +10413,11 @@ def refuse(why, reason, address=None):
 
 LOOP_ROUNDS = 6
 
+# Steps `reaching_definitions` may take for one outermost query, across
+# every join and loop round below it. See the note at its head.
+WALK_BUDGET = 1 << 17
+WALK_STEPS = 0
+
 # How many times `apply` may drop windows and re-place. Dropping one
 # un-swallows what it covered, which can expose a producer that was hidden
 # inside it, so the repair has to settle rather than run once. Finding 197.
@@ -10627,6 +10634,18 @@ def reaching_definitions(instructions, index, register, blocked, limit=640,
 	# "another path reaches this point" would refuse the very question that
 	# was posed -- and the fall-through way re-enters at the join itself.
 	# Finding 190.
+	# **One budget for the whole query, not one per walk.** Each join walks
+	# every way in, each way can meet another join, and a loop re-runs its
+	# ways up to LOOP_ROUNDS times: bounded by `depth`, but a product of
+	# fan-outs. Satisfactory's engine DLL had queries of 2^19 to 2^24 steps
+	# and spent over an hour of `apply` here; Starfield's largest is under
+	# 2^16, and its build is byte-identical with the budget. Counted from
+	# the outermost call -- the only one with nothing being visited and
+	# nothing assumed -- and exhausting it is a refusal like the walk's
+	# other budgets. Finding 388.
+	global WALK_STEPS
+	if not visiting and assume is None:
+		WALK_STEPS = 0
 	if not visiting and instructions[index][0] in blocked:
 		# **The reader's own address is a join like any other.** This
 		# refused outright unless `value_survives_loop` rescued it, which
@@ -10669,6 +10688,9 @@ def reaching_definitions(instructions, index, register, blocked, limit=640,
 			                         instructions[index][0])
 	narrow = "%xmm" + register[len("%ymm"):]
 	for step in range(1, limit + 1):
+		WALK_STEPS += 1
+		if WALK_STEPS > WALK_BUDGET:
+			return refuse(why, "walk budget exhausted")
 		position = index - step
 		if position < 0:
 			return refuse(why, "start of listing")
@@ -18275,6 +18297,26 @@ def main(argv):
 	if mode not in ("sabotage", "plan"):
 		argv[1] = grown_input(argv[1])
 
+	# **The default asks nothing of an image that cannot give it.**
+	# `--teb-scratch=auto` has its callback call `TlsAlloc`,
+	# `GetCurrentProcess` and `TerminateProcess` through the image's own
+	# imports, and `apply` refused, after placing every stub, an image
+	# importing none of them -- Satisfactory's engine DLL. A default must be
+	# a no-op where the thing it enables cannot be had (Finding 309's
+	# rule), so such an image is rewritten as under `off`, and said so.
+	# Decided here, before any mode reads the image, so `apply` and
+	# `verify` make the same choice. Finding 388.
+	if TEB_SCRATCH == "auto" and mode not in ("sabotage", "plan") \
+			and len(argv) > 1 and os.path.isfile(argv[1]):
+		image = open(argv[1], "rb").read()
+		missing = [name for name in TEB_IMPORTS
+		           if iat_rva(image, name) is None]
+		if missing:
+			TEB_SCRATCH = None
+			print(f"detour.py: the image does not import "
+			      f"{', '.join(missing)}, so --teb-scratch=auto runs as "
+			      f"off", file=sys.stderr)
+
 	if mode == "census":
 		return census(argv[1], argv[2], argv[3])
 
@@ -19520,6 +19562,8 @@ def iat_rva(data, name):
 	"""
 	pe = struct.unpack_from("<I", data, 0x3C)[0]
 	rva, _size = struct.unpack_from("<II", data, pe + 24 + 112 + 8)
+	if not rva:
+		return None			# no import directory at all
 	start = rva_to_offset(data, rva)
 	if start is None:
 		return None
