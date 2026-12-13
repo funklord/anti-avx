@@ -116,10 +116,14 @@ scratch register can borrow sixteen bytes of stack for a few
 instructions: a memory fault inside that span reaches its handler with
 the frame sixteen bytes off. No call runs there, so a C++ throw is not
 affected. Legacy SSE faults on a 16-byte memory operand that is not
-16-byte aligned, where VEX did not care, and a few FMA lowerings with
-one spare register still read the program's memory that way: 10 in
-Starfield's build. If the data is unaligned there, the rewritten program
-crashes where the original would not have.
+16-byte aligned, where VEX did not care, so the rewrite loads the
+program's data first wherever it would otherwise name it that way, and
+the verifier refuses an image where it does not. The operands left are
+the rewrite's own per-thread slots, aligned because the rewrite declares
+the alignment in the image's TLS directory -- which wine honours and
+Windows has not yet been seen to. And where the default FMA lowering has
+one spare register, its product of two NaNs can carry the other NaN's
+payload than the hardware's.
 
 Read [`project.md`](project.md). It is the authoritative record of intent
 and wins over the code, and its "Picking this up again" section is written

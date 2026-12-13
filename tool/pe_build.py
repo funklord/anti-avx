@@ -4216,6 +4216,35 @@ val:	.float	38.5
 """)
 
 
+# **A 128-bit FMA with a misaligned factor.** `vfmadd231ps (%rax),%xmm2,%xmm1`
+# lowered as `movaps %xmm2,scratch; mulps (%rax),scratch`, which faults
+# when `%rax` is not 16-byte aligned; the factor is loaded first now.
+# Lanes 0 and 1: 2*3+1 = 7 and 4*5+1 = 21, and 7 + 21 + 49 = 77.
+# Finding 388.
+PROGRAMS["unalignedfma128"] = (77, """
+	.text
+	.globl _start
+_start:
+	subq	$40, %rsp
+	leaq	block+8(%rip), %rax
+	vmovups	source(%rip), %xmm2
+	vmovups	ones(%rip), %xmm1
+	vfmadd231ps (%rax), %xmm2, %xmm1
+	vcvttss2si %xmm1, %eax
+	vshufps	$0x55, %xmm1, %xmm1, %xmm3
+	vcvttss2si %xmm3, %ecx
+	addl	%ecx, %eax
+	addl	$49, %eax
+	addq	$40, %rsp
+	ret
+func_end:
+	.p2align 4
+source:	.float 2.0, 4.0, 1.0, 1.0
+ones:	.float 1.0, 1.0, 1.0, 1.0
+block:	.float 0.0, 0.0, 3.0, 5.0, 1.0, 1.0
+""")
+
+
 # **A backward hammock whose site borrows.** `0x141b5758d` in Starfield:
 # `vcomiss; jbe` over a `vdivss` arm, joining on a `vmaxss` whose result
 # replaces its second source, so it needs a scratch -- and with every xmm

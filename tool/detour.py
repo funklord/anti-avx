@@ -586,11 +586,27 @@ def lower_fma(vex, tail, mnemonic, scratch, address=0, encoding=b"", at=0,
 	if factors[0] is MEMORY:
 		# The memory operand can only be read, never be the copy's source.
 		return None
-	body += encode_rr(None, MOVAPS, scratch, factors[0])
-	piece = operate(multiply, scratch, factors[1])
-	if piece is None:
-		return None
-	body += piece
+	# **A packed factor in memory is loaded, then multiplied into.** Legacy
+	# SSE faults on `mulps mem` that is not 16-byte aligned, and with one
+	# scratch the product cannot be built in the original's order without
+	# naming memory. Loaded first, the product is `mem * S1` -- which
+	# differs from the hardware's only in which NaN comes out when both
+	# factors are NaNs and the addend is not one, beside two roundings this
+	# lowering already accepts. Starfield's last ten program-data hazards
+	# were this shape. Finding 388.
+	staged = None
+	if factors[1] is MEMORY and not scalar and inplace.ALIGN_GUARD \
+			and not rip_relative(tail):
+		staged = load_operand(vex, tail, scratch, 0)
+	if staged is not None:
+		body += staged
+		body += encode_rr(prefix, multiply, scratch, factors[0])
+	else:
+		body += encode_rr(None, MOVAPS, scratch, factors[0])
+		piece = operate(multiply, scratch, factors[1])
+		if piece is None:
+			return None
+		body += piece
 
 	if operation == "maddsub" and not negated:
 		# Even lanes subtract and odd lanes add, which is what addsubps
@@ -7715,13 +7731,38 @@ def lower_ymm_span(entries, base, helper, at, pool, block=None,
 				"231": (low_s1, low_s2, low_dst),
 			}[order]
 
+			# **Memory goes through a register or the spare slot**, where
+			# legacy SSE needs it aligned (Finding 388): a factor through
+			# the second helper, free until the product is copied into
+			# it; an addend, read by both results while both helpers hold
+			# products, through the spare slot, parked before the product
+			# is formed -- or the site is refused.
+			guard = mem and inplace.ALIGN_GUARD and not rip_operand(tail)
+			park = spare_slot(block) if guard and addend is MEMORY \
+				and slot_arithmetic_safe() else None
+			if guard and addend is MEMORY and park is None:
+				return refuse("msubadd addend in memory wants a slot")
+
 			def apply_low(opcode, into, operand):
 				"""`opcode operand,into`, the operand a register or memory."""
+				if operand is MEMORY and guard and opcode == mul:
+					staged = load_operand(vex, tail, second_helper, 0)
+					if staged is None:
+						return None
+					return staged + encode_rr(prefix, opcode, into,
+					                          second_helper)
+				if operand is MEMORY and guard:
+					return span_slot_op(prefix, opcode, into, base, park,
+					                    block)
 				if operand is MEMORY:
 					return fma_mem_piece(vex, tail, prefix, opcode, into, 0,
 					                     address, encoding, at + len(body))
 				return encode_rr(prefix, opcode, into, operand)
 
+			if park is not None:
+				body += load_operand(vex, tail, helper, 0)
+				body += span_slot_move(helper, True, base, park, block,
+				                       at + len(body))
 			body += encode_rr(None, MOVAPS, helper, first)
 			piece = apply_low(mul, helper, other)
 			if piece is None:
@@ -7747,12 +7788,25 @@ def lower_ymm_span(entries, base, helper, at, pool, block=None,
 
 			def apply_high(opcode, into, which):
 				"""The same against a slot, or the memory's upper half."""
+				if which is MEMORY and guard and opcode == mul:
+					staged = load_operand(vex, tail, second_helper, SLOT)
+					if staged is None:
+						return None
+					return staged + encode_rr(prefix, opcode, into,
+					                          second_helper)
+				if which is MEMORY and guard:
+					return span_slot_op(prefix, opcode, into, base, park,
+					                    block)
 				if which is MEMORY:
 					return fma_mem_piece(vex, tail, prefix, opcode, into,
 					                     SLOT, address, encoding,
 					                     at + len(body))
 				return span_slot_op(prefix, opcode, into, base, which, block)
 
+			if park is not None:
+				body += load_operand(vex, tail, helper, SLOT)
+				body += span_slot_move(helper, True, base, park, block,
+				                       at + len(body))
 			body += span_slot_move(helper, False, base, sf, block,
 			                       at + len(body))
 			piece = apply_high(mul, helper, so)
@@ -22265,9 +22319,37 @@ def verify(original, patched, listing=None):
 	# allowed where its target is aligned, which is a fact of the image.
 	# Finding 341.
 	hazards, stub_hazards, rip_checked = [], [], 0
+	# **A slot is told from the program's data by its base register.** The
+	# per-thread block is loaded by `mov 0x5a5a5a5a(%rB),%rB` (the index a
+	# constant) or `mov (%rB,%rI,8),%rB`, and a packed operand based on a
+	# register holding that is one of the rewrite's own slots -- aligned
+	# where the image declares it, Finding 385 -- and stays `OPEN`. One
+	# based on anything else is the program's memory, which VEX read at
+	# any alignment and legacy SSE faults on, and is a failure. Forgotten at
+	# every `jmp`, where a stub ends. Finding 341's step 2, Finding 388.
+	block_regs, program = set(), []
 	for line in done.stdout.splitlines():
 		parts = line.split("\t")
-		if len(parts) < 3 or "%xmm" not in parts[2]:
+		if len(parts) < 3:
+			continue
+		text = parts[2].strip()
+		mnemonic, _sp, operands = text.partition(" ")
+		operands = operands.split("#")[0].strip()
+		if mnemonic == "jmp":
+			block_regs.clear()
+		target = operands.rsplit(",", 1)[-1].strip() if operands else ""
+		written = GPR_ALIASES.get(target[1:]) \
+			if target.startswith("%") else None
+		if written is not None:
+			loaded = re.fullmatch(
+				r"(0x5a5a5a5a\(%(r\w+)\)|\(%(r\w+),%r\w+,8\)),%(r\w+)",
+				operands.replace(" ", "")) if mnemonic == "mov" else None
+			if loaded and (loaded.group(2) or loaded.group(3)) \
+					== loaded.group(4):
+				block_regs.add(written)
+			else:
+				block_regs.discard(written)
+		if "%xmm" not in text:
 			continue
 		try:
 			where = int(parts[0].strip().rstrip(":"), 16)
@@ -22278,9 +22360,25 @@ def verify(original, patched, listing=None):
 		if verdict == "rip":
 			rip_checked += 1
 		elif verdict == "an unaligned RIP target":
-			hazards.append((where, parts[2].strip()))
+			hazards.append((where, text))
 		elif verdict is not None:
-			stub_hazards.append((where, parts[2].strip()))
+			base_reg = re.search(r"\(%(r\w+)", operands)
+			if base_reg and GPR_ALIASES.get(base_reg.group(1)) in block_regs:
+				stub_hazards.append((where, text))
+			else:
+				program.append((where, text))
+	if program and inplace.ALIGN_GUARD:
+		print(f"verify: FAILED -- {len(program):,} stub instruction(s) take "
+		      f"the program's memory as a packed operand legacy SSE needs "
+		      f"aligned (Finding 341)", file=sys.stderr)
+		for where, text in program[:10]:
+			print(f"    0x{where:x}  {text}", file=sys.stderr)
+		problems += 1
+	elif program:
+		stub_hazards += program
+	else:
+		print("verify: no stub instruction takes the program's memory as a "
+		      "packed operand legacy SSE needs aligned")
 	# A site inside a placed window is not an instruction any more -- its
 	# bytes are the window's jump and padding, and the jump's rel32 read as
 	# an opcode was a false `pxor (%rsi)` at 0x141d5c2b8. The window's code

@@ -14306,10 +14306,30 @@ fixture `loadopmem`, 8 bytes off alignment: 77, 5 with the previous emitter, 29 
 same way: through the second helper, else through the product slot before the product
 overwrites it -- EOSSDK's last 18 were these; fixture `unalignedfnm`: 77, 5 before, 29
 off. With all of it, program-data hazards: Starfield 11 -> 10, EOSSDK 46 -> 0,
-coreclr 0; Starfield passes `verify`, 28 VEX rows left as before. Starfield's 10 are
-the 128-bit FMA lowering's, `movaps S1,scratch; mulps mem,scratch`, which keeps the
-hardware's NaN priority (addend, then S1, then the memory operand) only by
-multiplying in that order, and has one scratch.
+coreclr 0; Starfield passes `verify`, 28 VEX rows left as before. Starfield's 10 were
+the 128-bit FMA lowering's, `movaps S1,scratch; mulps mem,scratch`, with one scratch.
+**They now load the factor and multiply into it**, `movups mem,scratch; mulps
+S1,scratch`: that differs from the hardware only in which NaN comes out when both
+factors are NaNs and the addend is not -- the add takes the addend's NaN first --
+beside the two roundings this lowering already accepts, and a fault is a crash. The
+operand order is kept everywhere else. Fixture `unalignedfma128` in `check-pe`: 77,
+5 before, 29 original; `check-vex` still reports 0 unexplained over 2,625 comparisons.
+Starfield: no stub operand left on program data, 471 `OPEN`, all slots.
+
+**And `verify` now refuses one, which is Finding 341's step 2.** It tells a slot from
+the program's data by the base register: the block is loaded by `mov
+0x5a5a5a5a(%rB),%rB` or `mov (%rB,%rI,8),%rB`, a packed operand based on a register
+holding it is a slot and stays `OPEN`, and one based on anything else fails the image.
+The registers holding a block are forgotten at every `jmp`, where a stub ends.
+`unalignedlane` built by the emitter before the parking fails it, naming `mulps
+0x10(%rax)`; built now, it passes. **Its first run found two more** that no count of
+mine had: `check-mingw`'s 256-bit FMA fixture multiplies by `-0x20(%r8)` in a
+`vfmsubadd231ps`, whose branch computes both results and a blend. A factor there now
+goes through the second helper, free until the product is copied into it; an addend in
+memory, read by both results while both helpers hold products, is parked in the spare
+slot before the product is formed, or the site is refused. Starfield's 14 `msubadd`
+are register-only, and its build is byte-identical; it passes `verify` with the
+new check.
 
 **A shift by a count in an xmm register is a shape of its own.** What EOSSDK keeps is
 not spread thin: 2,426 of its 6,684 survivors are `vpsrad %xmmC,%ymmS,%ymmD`, and
@@ -14345,8 +14365,13 @@ the image's imports, and this DLL imports none of them -- found only after every
 was placed. An image missing any of them is now rewritten as under `off`, decided in
 `main` before any mode reads it so `apply` and `verify` agree, and said on stderr.
 Starfield imports all three. With both, the DLL rewrites 172,712 -> 54,032 VEX and
-passes `verify`, in 67 minutes of apply and verify; what the 54,032 are is the next
-question.
+passes `verify`, in 67 minutes of apply and verify. **The 54,032 are mostly a
+multi-target image's other targets**: the DLL holds 23,706 EVEX instructions and 44
+`cpuid`/`xgetbv` sites in 9 functions, and the survivors read as the same kernels for
+AVX, AVX2 and AVX-512 -- `vmaskmovps` 3,030, `vgatherqps`/`vgatherdps` 1,160, `vtestps`
+1,355, mask-register `kmovq`/`kortestb`/`kandb` 2,393 -- the shape of ISPC's per-target
+compilation, which Unreal uses, chosen at run time. Which of them a CPU without AVX
+could select was not read; the strings are stripped, so the dispatch is unnamed.
 
 ### Finding 387 -- a full header grows, and an empty callback array gets one of its own
 
