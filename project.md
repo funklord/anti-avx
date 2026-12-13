@@ -5,14 +5,16 @@ First read ~/.claude/CLAUDE.md for core directives
 Static rewriting of x86-64 PE binaries built with a whole-program `/arch:AVX` or
 `/arch:AVX2` baseline, so they run on CPUs without AVX.
 
-**Left off (2026-11-19):** the game folder holds the full `--fma=exact` build for a test;
+**Left off (2026-12-13):** Finding 388 took the rewriter to three images from other
+games and fixed what they exposed. **Before that (2026-11-19):** the game folder holds the full `--fma=exact` build for a test;
 the holder then wants the faster default back, built at `build/Starfield-default.exe` --
 Finding 384's last paragraph has the swap. Open: whether Findings 385 and 386 hold under
 Windows' loader (Open questions). Latest work: Findings 384 to 388.
 
-**Status:** the rewriter works. `tool/detour.py` rewrites **804,923 of 804,948 VEX
-sites -- 99.99%** -- through 202,983 detours, and every `make detour-verify` invariant
-holds on the result. **25 sites are left** (Finding 379, 2026-10-23), every one behind
+**Status:** the rewriter works. `tool/detour.py` rewrites **804,925 of 804,948 VEX
+sites -- 99.99%** -- through 202,911 detours, and every `make detour-verify` invariant
+holds on the result. **23 sites are left** (Finding 379, 2026-10-23, and two more
+lowered by Finding 388 on 2026-12-13), every one behind
 a CPU gate that opens only where the CPU runs it natively, so converting them is worth
 nothing and none can run here (*24 of the 33 left are behind a SIMD gate*, re-read
 2026-10-23). Five more rows
@@ -14286,8 +14288,28 @@ build 127 before, 55 with the `lanemem` route, 11 with all of them -- 10 `mulps`
 496 -> 482, EOSSDK 2,674 -> 2,646, coreclr 883), because each parked operand becomes a
 slot operand, which `verify` cannot tell from the program's. Starfield: 202,911
 detours against 202,983 and 519,620 in place against 519,618, `verify` passes, and 28 VEX rows are left
-against 30 -- two sites more lowered, which this did not set out to do and has not
-named.
+against 30 -- two sites more lowered, `0x142e2faa0` (`vmovups %ymm6,%ymm0`) and
+`0x14374e704` (`vmulpd %ymm5,%ymm3,%ymm5`), both among Finding 379's gated 25.
+
+**And where a window has a second helper, the FMA branch now uses it.** The default
+FMA's memory forms were written for one register, and with two they still named the
+program's memory as a packed operand: `fma231`'s stub multiplied by `(%rax)` though
+xmm5 was free. The operand is now loaded into the second helper and named as a
+register, in the original's order; the spare slot is the route only where there is
+no second helper, and a span (`span_candidate` with a per-thread block) now carries one
+too, the first transient slot none of its members uses. `fma231`, `fma132` and
+`fmamem` keep no packed operand on program memory and still answer 77. `loadop`, an
+operation on memory alone (`vpabsd (%rax),%ymm1`), loads its low half's operand
+through the helper and its upper half's into the helper, operating on it in place;
+fixture `loadopmem`, 8 bytes off alignment: 77, 5 with the previous emitter, 29 with
+`--shadow-regs=off`. The negated forms, `D = addend - product`, multiply by memory the
+same way: through the second helper, else through the product slot before the product
+overwrites it -- EOSSDK's last 18 were these; fixture `unalignedfnm`: 77, 5 before, 29
+off. With all of it, program-data hazards: Starfield 11 -> 10, EOSSDK 46 -> 0,
+coreclr 0; Starfield passes `verify`, 28 VEX rows left as before. Starfield's 10 are
+the 128-bit FMA lowering's, `movaps S1,scratch; mulps mem,scratch`, which keeps the
+hardware's NaN priority (addend, then S1, then the memory operand) only by
+multiplying in that order, and has one scratch.
 
 **A shift by a count in an xmm register is a shape of its own.** What EOSSDK keeps is
 not spread thin: 2,426 of its 6,684 survivors are `vpsrad %xmmC,%ymmS,%ymmD`, and
@@ -14594,6 +14616,11 @@ helper calls. After the test the game goes back to the faster default,
 `build/Starfield-default.exe`, built and verified from the same tool and ready to copy
 in its place -- check the game is not running, copy, `cmp`. Neither has been run in
 the game yet.
+
+**`build/Starfield-default.exe` was rebuilt on 2026-12-13** at `c647efe` (md5
+`a99276c5`), verify clean: Finding 388's alignment parking takes its stub operands on
+program data from 127 to 11. The Nov 19 build is beside it as
+`build/Starfield-default-2026-11-19.exe`. The swap is the same.
 
 ### Finding 383 -- the rules real compilers need that Starfield never asked for
 

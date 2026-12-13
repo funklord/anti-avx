@@ -2468,6 +2468,44 @@ tls_directory:
 """)
 
 
+# **An operation on memory alone, misaligned**: `vpabsd (%rax),%ymm1` with
+# `%rax` 8 bytes off, which `loadop` lowered as `pabsd 0x10(%rax)` -- a
+# fault on legacy SSE. |-3| + |-40| + 34 = 77. Finding 388.
+PROGRAMS["loadopmem"] = (77, """
+	.text
+	.globl _start
+_start:
+	subq	$40, %rsp
+	leaq	ints+8(%rip), %rax
+	vpabsd	(%rax), %ymm1
+	vextractf128 $1, %ymm1, %xmm2
+	vmovd	%xmm1, %eax
+	vmovd	%xmm2, %ecx
+	addl	%ecx, %eax
+	addl	$34, %eax
+	vzeroupper
+	addq	$40, %rsp
+	ret
+func_end:
+	.p2align 5
+ints:	.long	0, 0, -3, 1, 1, 1, -40, 1, 1, 1, 1, 1
+	.p2align 4
+tls_raw:
+	.long	0x55667788, 0x11223344
+	.long	0, 0
+tls_raw_end:
+tls_index:
+	.long	0
+	.long	0
+tls_callbacks:
+	.quad	0
+	.p2align 3
+tls_directory:
+	.quad	0, 0, 0, 0
+	.long	0, 0
+""")
+
+
 # **`unaligned256` with one register to spare.** xmm0, xmm3 and xmm4 are
 # live across the site, so the upper half has its helper and no second
 # one to load the misaligned operand through, and `parked_high` parks it
@@ -2593,6 +2631,56 @@ _start:
 	cvttss2si %xmm0, %edx
 	addl	%edx, %eax
 	addl	$49, %eax
+	vzeroupper
+	addq	$40, %rsp
+	ret
+func_end:
+	.p2align 5
+source:	.float 2.0, 1.0, 1.0, 1.0, 5.0, 1.0, 1.0, 1.0
+ones:	.float 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0
+	.p2align 4
+block:	.float 0.0, 0.0, 3.0, 1.0, 1.0, 1.0, 4.0, 1.0, 1.0, 1.0, 1.0, 1.0
+	.p2align 4
+tls_raw:
+	.long	0x55667788, 0x11223344
+	.long	0, 0
+tls_raw_end:
+tls_index:
+	.long	0
+	.long	0
+tls_callbacks:
+	.quad	0
+	.p2align 3
+tls_directory:
+	.quad	0, 0, 0, 0
+	.long	0, 0
+""")
+
+
+# **The negated form, the same way**: `vfnmadd231ps mem,S,D` is `D - S*mem`,
+# and with one helper its factor is parked in the product slot before the
+# product overwrites it. 1 - 2*3 + 1 - 5*4 + 101 = 77. Finding 388.
+PROGRAMS["unalignedfnm"] = (77, """
+	.text
+	.globl _start
+_start:
+	subq	$40, %rsp
+	xorps	%xmm0, %xmm0
+	xorps	%xmm3, %xmm3
+	xorps	%xmm4, %xmm4
+	leaq	block+8(%rip), %rax
+	vmovups	source(%rip), %ymm2
+	vmovups	ones(%rip), %ymm1
+	vfnmadd231ps (%rax), %ymm2, %ymm1
+	vextractf128 $1, %ymm1, %xmm5
+	vcvttss2si %xmm1, %eax
+	vcvttss2si %xmm5, %ecx
+	addl	%ecx, %eax
+	addss	%xmm3, %xmm0
+	addss	%xmm4, %xmm0
+	cvttss2si %xmm0, %edx
+	addl	%edx, %eax
+	addl	$101, %eax
 	vzeroupper
 	addq	$40, %rsp
 	ret

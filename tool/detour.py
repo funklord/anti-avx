@@ -7017,15 +7017,36 @@ def lower_ymm_span(entries, base, helper, at, pool, block=None,
 			# memory, through the helper. Finding 382.
 			if helper is None:
 				return refuse("loadop wants a helper")
+			# **Through the helper where legacy SSE needs the operand
+			# aligned**: the low half loads it there, the helper being
+			# idle until the upper half, and the upper half loads into the
+			# helper and operates on it in place -- the operation reads
+			# one operand and writes another, so they may be the same
+			# register. A widening form reads an m64 and is untouched.
+			# EOSSDK-Win64-Shipping.dll had 28 `pabsd`/`pabsw` here.
+			# Finding 388.
 			low = narrow_piece(vex, tail, 0, address, len(encoding),
-			                   at + len(body))
+			                   at + len(body), scratch=helper)
 			if low is None:
 				return refuse("loadop low half cannot be narrowed")
 			body += low
 			high_vex, high_tail = retarget(vex, tail, helper)
-			piece = narrow_piece(high_vex, high_tail,
-			                     WIDEN.get(mnemonic, SLOT), address,
-			                     len(encoding), at + len(body))
+			delta = WIDEN.get(mnemonic, SLOT)
+			moved = None if rip_operand(tail) \
+				else inplace.offset_operand(tail, delta)
+			staged = None
+			if inplace.ALIGN_GUARD and moved is not None \
+					and inplace.needs_alignment(dict(vex, L=0), moved):
+				load = load_operand(vex, tail, helper, delta)
+				operate = inplace.sse_encoding(
+					dict(vex, L=0, R=helper >> 3, X=0, B=helper >> 3),
+					tail[:1] + bytes([0xC0 | ((helper & 7) << 3)
+					                  | (helper & 7)]))
+				if load is not None and operate is not None:
+					staged = load + operate
+			piece = staged if staged is not None else narrow_piece(
+				high_vex, high_tail, delta, address, len(encoding),
+				at + len(body))
 			if piece is None:
 				return refuse("loadop high half cannot be narrowed")
 			body += piece
@@ -7545,13 +7566,35 @@ def lower_ymm_span(entries, base, helper, at, pool, block=None,
 			(f0, f1), addend = pairs[order]
 			if f0 is MEMORY:
 				return refuse("negated FMA cannot copy from memory")
-			body += encode_rr(None, MOVAPS, helper, f0)
-			if f1 is MEMORY:
+			# **A factor in memory goes through a register or the product
+			# slot**, where legacy SSE needs it aligned: the second helper
+			# where there is one, else the product slot before the product
+			# overwrites it. The multiply keeps its order. Finding 388.
+			guard = inplace.ALIGN_GUARD and not rip_operand(tail)
+			via = second_helper if guard and second_helper is not None \
+				and load_operand(vex, tail, second_helper, 0) is not None \
+				else None
+			park = product_slot if guard and via is None \
+				and product_slot is not None and slot_arithmetic_safe() \
+				and load_operand(vex, tail, helper, 0) is not None else None
+			if f1 is MEMORY and via is not None:
+				body += load_operand(vex, tail, via, 0)
+				body += encode_rr(None, MOVAPS, helper, f0)
+				body += encode_rr(prefix, mul, helper, via)
+			elif f1 is MEMORY and park is not None:
+				body += load_operand(vex, tail, helper, 0)
+				body += span_slot_move(helper, True, base, park, block,
+				                       at + len(body))
+				body += encode_rr(None, MOVAPS, helper, f0)
+				body += span_slot_op(prefix, mul, helper, base, park, block)
+			elif f1 is MEMORY:
+				body += encode_rr(None, MOVAPS, helper, f0)
 				piece = at_mem(mul, prefix, helper, 0)
 				if piece is None:
 					return refuse("negated FMA cannot reach its operand")
 				body += piece
 			else:
+				body += encode_rr(None, MOVAPS, helper, f0)
 				body += encode_rr(prefix, mul, helper, f1)
 			if addend is MEMORY:
 				piece = at_mem(load, None, low_dst, 0)
@@ -7571,9 +7614,19 @@ def lower_ymm_span(entries, base, helper, at, pool, block=None,
 			(g0, g1), gadd = slots[order]
 			if g0 is MEMORY:
 				return refuse("negated FMA cannot copy from memory")
+			if g1 is MEMORY and via is not None:
+				body += load_operand(vex, tail, via, SLOT)
+			elif g1 is MEMORY and park is not None:
+				body += load_operand(vex, tail, helper, SLOT)
+				body += span_slot_move(helper, True, base, park, block,
+				                       at + len(body))
 			body += span_slot_move(helper, False, base, g0, block,
 			                       at + len(body))
-			if g1 is MEMORY:
+			if g1 is MEMORY and via is not None:
+				piece = encode_rr(prefix, mul, helper, via)
+			elif g1 is MEMORY and park is not None:
+				piece = span_slot_op(prefix, mul, helper, base, park, block)
+			elif g1 is MEMORY:
 				piece = at_mem(mul, prefix, helper, SLOT)
 			else:
 				piece = span_slot_op(prefix, mul, helper, base, g1, block)
@@ -8150,8 +8203,13 @@ def lower_ymm_span(entries, base, helper, at, pool, block=None,
 			# Starfield's default build wrote `addps (%rdx),%xmm3` here.
 			# Finding 341.
 			guard = inplace.ALIGN_GUARD and not rip_operand(tail)
-			park = spare_slot(block) if guard and slot_arithmetic_safe() \
+			# A second helper, where the window has one, is the simpler
+			# home: the operand is loaded into it and named as a register.
+			via = second_helper if guard and second_helper is not None \
+				and load_operand(vex, tail, second_helper, 0) is not None \
 				else None
+			park = spare_slot(block) if guard and via is None \
+				and slot_arithmetic_safe() else None
 
 			def staged(reg, delta):
 				return load_operand(vex, tail, reg, delta)
@@ -8185,7 +8243,11 @@ def lower_ymm_span(entries, base, helper, at, pool, block=None,
 				# 231, and the same move-back as `lanereg3`: the
 				# destination is the addend, and only addition commutes.
 				parked = parked_mem(0) if park is not None else None
-				if parked is not None:
+				if via is not None:
+					body += staged(via, 0)
+					body += encode_rr(None, MOVAPS, helper, low_s1)
+					piece = encode_rr(prefix, mul, helper, via)
+				elif parked is not None:
 					body += parked
 					body += encode_rr(None, MOVAPS, helper, low_s1)
 					piece = span_slot_op(prefix, mul, helper, base, park,
@@ -8211,8 +8273,12 @@ def lower_ymm_span(entries, base, helper, at, pool, block=None,
 			parked = parked_mem(SLOT) if park is not None else None
 			if parked is not None:
 				body += parked
+			elif via is not None:
+				body += staged(via, SLOT)
 
 			def high_mem(opcode, pfx):
+				if via is not None:
+					return encode_rr(pfx, opcode, helper, via)
 				if parked is not None:
 					return span_slot_op(pfx, opcode, helper, base, park,
 					                    block)
@@ -10154,7 +10220,15 @@ def span_candidate(instructions, plain, positions, index, blocked, home,
 		free = sorted(window_gpr_free(home, address, window), reverse=True)
 		if len(free) < 2:
 			return None
-		base, block = tls[1], (free[0], free[1], tls[0])
+		# **And a transient slot no member uses, for parking an operand
+		# legacy SSE needs aligned** (`parked_high`), in the place a unit
+		# window keeps it. Mode False, no mover, nothing borrowed or
+		# stashed: the fields between are what a span never has.
+		# Finding 388.
+		used = set(slots.values())
+		spare = next((i for i in range(TLS_SLOTS) if i not in used), None)
+		base, block = tls[1], (free[0], free[1], tls[0], False, None,
+		                       None, None, (), (), None, spare)
 	if len(slots) > max(SLOTS_PER_REGION, TLS_SLOTS if block else 0):
 		return None
 	entries = span_entries(members, instructions, slots, scope, plain)

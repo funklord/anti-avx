@@ -116,8 +116,8 @@ scratch register can borrow sixteen bytes of stack for a few
 instructions: a memory fault inside that span reaches its handler with
 the frame sixteen bytes off. No call runs there, so a C++ throw is not
 affected. Legacy SSE faults on a 16-byte memory operand that is not
-16-byte aligned, where VEX did not care, and a few 256-bit operations
-with no spare register still read the program's memory that way: 11 in
+16-byte aligned, where VEX did not care, and a few FMA lowerings with
+one spare register still read the program's memory that way: 10 in
 Starfield's build. If the data is unaligned there, the rewritten program
 crashes where the original would not have.
 
