@@ -421,7 +421,25 @@ def offset_operand(tail, delta):
 
 
 def split_operands(text):
-	"""Split an AT&T operand list on top-level commas."""
+	"""Split an AT&T operand list on top-level commas.
+
+	A new list each call, from a cache of tuples: the reaching-definition
+	walk asks this of the same operand text millions of times on an Unreal
+	image, and a caller may change what it is given. Finding 388.
+	"""
+	found = _SPLIT_CACHE.get(text)
+	if found is None:
+		if len(_SPLIT_CACHE) >= 1 << 20:
+			_SPLIT_CACHE.clear()
+		found = _SPLIT_CACHE[text] = tuple(_split_operands(text))
+	return list(found)
+
+
+_SPLIT_CACHE = {}
+
+
+def _split_operands(text):
+	"""`split_operands`, uncached."""
 	out, depth, start = [], 0, 0
 	for i, ch in enumerate(text):
 		if ch == "(":

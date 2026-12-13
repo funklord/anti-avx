@@ -10387,6 +10387,26 @@ def predecessors_of(instructions, position, sources):
 	"""
 	if sources is None:
 		return None
+	# **Asked again and again of the same join**, by every walk that meets
+	# it and every loop round, so the answer is kept for as long as the
+	# listing and the source map it came from are the ones being asked
+	# about -- both built once, by `analysis_context`. A copy goes out, so
+	# a caller cannot change the kept one. Finding 388.
+	if _PREDECESSORS[0] is not instructions or _PREDECESSORS[1] is not sources:
+		_PREDECESSORS[:] = [instructions, sources, {}]
+	kept = _PREDECESSORS[2]
+	if position not in kept:
+		kept[position] = predecessors_uncached(instructions, position,
+		                                       sources)
+	found = kept[position]
+	return None if found is None else list(found)
+
+
+_PREDECESSORS = [None, None, {}]
+
+
+def predecessors_uncached(instructions, position, sources):
+	"""`predecessors_of`, asked afresh."""
 	address = instructions[position][0]
 	# **Blocked, but no branch names it: the ways in are not enumerable.**
 	# This only refused when the way list came out EMPTY, which happens

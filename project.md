@@ -14411,6 +14411,13 @@ scratch. The product is now formed in the destination, one of its factors, and t
 scratch loads the addend, with the same two-NaN caveat for the multiply's order.
 Fixture `unalignedfma213` in `check-pe`: 77, 5 before.
 
+**And two caches, which change no byte.** `predecessors_of` is asked again and again
+of the same join, so its answer is kept for as long as the listing and source map it
+came from are the ones asked about -- both built once, by `analysis_context` -- and
+`split_operands` keeps tuples and hands out lists. Satisfactory's apply 31 -> 26
+minutes, byte-identical; Starfield's byte-identical. Caching whole outermost queries
+would not help: 1,329 of 38,685 repeat.
+
 ### Finding 387 -- a full header grows, and an empty callback array gets one of its own
 
 **Rewriting the DLLs Starfield ships found two faults the game itself never showed.**
@@ -14698,10 +14705,11 @@ helper calls. After the test the game goes back to the faster default,
 in its place -- check the game is not running, copy, `cmp`. Neither has been run in
 the game yet.
 
-**`build/Starfield-default.exe` was rebuilt on 2026-12-13** at `c647efe` (md5
-`a99276c5`), verify clean: Finding 388's alignment parking takes its stub operands on
-program data from 127 to 11. The Nov 19 build is beside it as
-`build/Starfield-default-2026-11-19.exe`. The swap is the same.
+**`build/Starfield-default.exe` was rebuilt on 2026-12-13** at `47f926f` (md5
+`07e81c2f`), verify clean with its program-data check: Finding 388 takes its stub
+operands on program data from 127 to 0. The Nov 19 build is beside it as
+`build/Starfield-default-2026-11-19.exe`, and an intermediate one as
+`build/Starfield-default-c647efe.exe`. The swap is the same.
 
 ### Finding 383 -- the rules real compilers need that Starfield never asked for
 
