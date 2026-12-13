@@ -14249,6 +14249,46 @@ window at `mingw-fma-wide`'s `vfmadd213ps -0x20(%rcx)`, the `vfmsubadd231ps` aft
 went unlowered for want of a second helper, and `check-mingw`'s 256-bit build died on
 it; `check-shadow-pe` and `make check` had passed.
 
+**And the alignment hazards of Finding 341 have a second route.** coreclr's `verify`
+counts 883 `OPEN` stub operands; Starfield's default build counts 496. 253 of
+Starfield's are slots, `disp(%r11)`, aligned where the image declares the TLS alignment
+(Finding 385). The other 243 are the program's own data, and 75 of them one shape: a
+`lanemem` upper half, `movups second,H; op mem+16,H`, with no second helper to load the
+operand through. `parked_high` parks it in the destination's slot instead -- dead, since
+the operation overwrites it -- and takes that slot as the memory operand, keeping the
+original's operand order, because swapping a float add's changes which NaN comes out:
+
+    movups mem+16,H;  movups H,slot_D;  movups slot_S1,H;  op slot_D,H
+
+Fixture `unalignedpark` in `check-shadow-pe` holds xmm0, xmm3 and xmm4 live so only
+one volatile register is free: 77 with the route, 5 (the #GP) with the old emitter, 29
+with `--shadow-regs=off`. `verify` still counts the slot operand `OPEN`, since it cannot
+tell a slot from one instruction.
+
+**Where the destination is its own source there is no dead slot, so a unit window
+claims one.** `lane` (`op mem,D,D`) reads and writes one slot, and EOSSDK's
+program-data hazards were 260 of 304 that shape or `lanemem`'s. `unit_candidate`
+already kept a spare block slot for a negated FMA with one helper (Finding 329); a
+window with one helper and a `lane` or `lanemem` member on a non-RIP operand now claims
+it too, and `parked_high` parks there. The default FMA's memory forms take the same
+route: the low half of 213 and 132 loads the operand through the helper, idle until
+the upper half, and 231's low half and every upper half park `mem+16` in the spare slot
+before the helper is loaded -- the `addps (%rdx),%xmm3` Starfield's build wrote.
+Fixtures `unalignedlane` and `unalignedfma`: 77 each, 5 with the previous emitter, 29
+with `--shadow-regs=off`. A span, as against a unit window, has no spare slot and keeps
+the old emission; `fma231`'s stub still multiplies by `(%rax)` directly.
+
+**Measured, counting a stub operand as the program's own when its base is not the
+stub's block register** (the block is `%r11` in most stubs and `%rcx` in some, so the
+243 above, which counted everything but `%r11`, overstated it): Starfield's default
+build 127 before, 55 with the `lanemem` route, 11 with all of them -- 10 `mulps` and a
+`subps`, in spans. EOSSDK 304 -> 60, coreclr 155 -> 0. `OPEN` barely moves (Starfield
+496 -> 482, EOSSDK 2,674 -> 2,646, coreclr 883), because each parked operand becomes a
+slot operand, which `verify` cannot tell from the program's. Starfield: 202,911
+detours against 202,983 and 519,620 in place against 519,618, `verify` passes, and 28 VEX rows are left
+against 30 -- two sites more lowered, which this did not set out to do and has not
+named.
+
 ### Finding 387 -- a full header grows, and an empty callback array gets one of its own
 
 **Rewriting the DLLs Starfield ships found two faults the game itself never showed.**

@@ -2418,6 +2418,157 @@ tls_directory:
 """)
 
 
+# **`unaligned256` with one register to spare.** xmm0, xmm3 and xmm4 are
+# live across the site, so the upper half has its helper and no second
+# one to load the misaligned operand through, and `parked_high` parks it
+# in the destination's slot instead: `mulps 0x10(%rax)` there faults, as
+# `unaligned256`'s 5 showed. 2*3 + 5*4 + 51 = 77. Finding 341.
+PROGRAMS["unalignedpark"] = (77, """
+	.text
+	.globl _start
+_start:
+	subq	$40, %rsp
+	xorps	%xmm0, %xmm0
+	xorps	%xmm3, %xmm3
+	xorps	%xmm4, %xmm4
+	leaq	block+8(%rip), %rax
+	vmovups	source(%rip), %ymm2
+	vmulps	(%rax), %ymm2, %ymm1
+	vextractf128 $1, %ymm1, %xmm5
+	vcvttss2si %xmm1, %eax
+	vcvttss2si %xmm5, %ecx
+	addl	%ecx, %eax
+	addss	%xmm3, %xmm0
+	addss	%xmm4, %xmm0
+	cvttss2si %xmm0, %edx
+	addl	%edx, %eax
+	addl	$51, %eax
+	vzeroupper
+	addq	$40, %rsp
+	ret
+func_end:
+	.p2align 5
+source:	.float 2.0, 1.0, 1.0, 1.0, 5.0, 1.0, 1.0, 1.0
+	.p2align 4
+block:	.float 0.0, 0.0, 3.0, 1.0, 1.0, 1.0, 4.0, 1.0, 1.0, 1.0, 1.0, 1.0
+	.p2align 4
+tls_raw:
+	.long	0x55667788, 0x11223344
+	.long	0, 0
+tls_raw_end:
+tls_index:
+	.long	0
+	.long	0
+tls_callbacks:
+	.quad	0
+	.p2align 3
+tls_directory:
+	.quad	0, 0, 0, 0
+	.long	0, 0
+""")
+
+
+# **And with the destination its own source**, `op mem,D,D`: the `lane`
+# shape, where no slot is dead to park in, so the window's spare slot is
+# the park. 260 of EOSSDK-Win64-Shipping.dll's 304 program-data hazards
+# were this shape or `lanemem`'s. Finding 341.
+PROGRAMS["unalignedlane"] = (77, """
+	.text
+	.globl _start
+_start:
+	subq	$40, %rsp
+	xorps	%xmm0, %xmm0
+	xorps	%xmm3, %xmm3
+	xorps	%xmm4, %xmm4
+	leaq	block+8(%rip), %rax
+	vmovups	source(%rip), %ymm2
+	vmulps	(%rax), %ymm2, %ymm2
+	vextractf128 $1, %ymm2, %xmm5
+	vcvttss2si %xmm2, %eax
+	vcvttss2si %xmm5, %ecx
+	addl	%ecx, %eax
+	addss	%xmm3, %xmm0
+	addss	%xmm4, %xmm0
+	cvttss2si %xmm0, %edx
+	addl	%edx, %eax
+	addl	$51, %eax
+	vzeroupper
+	addq	$40, %rsp
+	ret
+func_end:
+	.p2align 5
+source:	.float 2.0, 1.0, 1.0, 1.0, 5.0, 1.0, 1.0, 1.0
+	.p2align 4
+block:	.float 0.0, 0.0, 3.0, 1.0, 1.0, 1.0, 4.0, 1.0, 1.0, 1.0, 1.0, 1.0
+	.p2align 4
+tls_raw:
+	.long	0x55667788, 0x11223344
+	.long	0, 0
+tls_raw_end:
+tls_index:
+	.long	0
+	.long	0
+tls_callbacks:
+	.quad	0
+	.p2align 3
+tls_directory:
+	.quad	0, 0, 0, 0
+	.long	0, 0
+""")
+
+
+# **The default FMA with a misaligned operand and one free register.**
+# `vfmadd231ps mem,S,D` lowers to a multiply and an add per half, and its
+# `mulps mem` faults where `mem` is not 16-byte aligned; with one helper
+# the operand is parked in the window's spare slot. 2*3+1 + 5*4+1 + 49 =
+# 77. Finding 341.
+PROGRAMS["unalignedfma"] = (77, """
+	.text
+	.globl _start
+_start:
+	subq	$40, %rsp
+	xorps	%xmm0, %xmm0
+	xorps	%xmm3, %xmm3
+	xorps	%xmm4, %xmm4
+	leaq	block+8(%rip), %rax
+	vmovups	source(%rip), %ymm2
+	vmovups	ones(%rip), %ymm1
+	vfmadd231ps (%rax), %ymm2, %ymm1
+	vextractf128 $1, %ymm1, %xmm5
+	vcvttss2si %xmm1, %eax
+	vcvttss2si %xmm5, %ecx
+	addl	%ecx, %eax
+	addss	%xmm3, %xmm0
+	addss	%xmm4, %xmm0
+	cvttss2si %xmm0, %edx
+	addl	%edx, %eax
+	addl	$49, %eax
+	vzeroupper
+	addq	$40, %rsp
+	ret
+func_end:
+	.p2align 5
+source:	.float 2.0, 1.0, 1.0, 1.0, 5.0, 1.0, 1.0, 1.0
+ones:	.float 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0
+	.p2align 4
+block:	.float 0.0, 0.0, 3.0, 1.0, 1.0, 1.0, 4.0, 1.0, 1.0, 1.0, 1.0, 1.0
+	.p2align 4
+tls_raw:
+	.long	0x55667788, 0x11223344
+	.long	0, 0
+tls_raw_end:
+tls_index:
+	.long	0
+	.long	0
+tls_callbacks:
+	.quad	0
+	.p2align 3
+tls_directory:
+	.quad	0, 0, 0, 0
+	.long	0, 0
+""")
+
+
 # 9. A zero store with a conditional branch between it and the zeroing, and
 # the branch not taken. Walking back over a `jcc` is sound -- reaching the
 # store by falling through one means it was not taken on this execution --

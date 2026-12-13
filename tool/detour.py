@@ -6632,6 +6632,82 @@ def span_slot_op(prefix, opcode, reg, base, slot, block):
 	return bytes(out)
 
 
+def load_operand(vex, tail, reg, delta):
+	"""`movups <the memory operand, plus delta>,%xmm<reg>`, or None.
+
+	Not for a RIP operand, whose displacement `narrow_piece` corrects.
+	"""
+	if rip_operand(tail):
+		return None
+	moved = tail if delta == 0 else inplace.offset_operand(tail, delta)
+	if moved is None:
+		return None
+	extra = addressing_bytes(moved)
+	if len(moved) < 2 + extra:
+		return None
+	return inplace.sse_encoding(
+		dict(vex, map=1, pp=0, W=0, R=reg >> 3, L=0),
+		bytes([0x10, (moved[1] & 0xC7) | ((reg & 7) << 3)])
+		+ moved[2:2 + extra])
+
+
+def spare_slot(block):
+	"""The block's spare scratch slot, or None. See `unit_candidate`."""
+	return block[10] if block is not None and len(block) > 10 else None
+
+
+def parked_high(vex, tail, helper, base, park, source, block, at):
+	"""A lane upper half with no second helper, or None.
+
+	The plain emission is `movups source,H; op mem+16,H`, and legacy SSE
+	faults on that operand unless it is 16-byte aligned, which VEX never
+	asked. With one register the operand cannot be loaded and kept beside
+	the slot, so it is parked in a slot nothing else needs then, and the
+	operation takes that slot as its memory operand, in the original's
+	order:
+
+	    movups mem+16,H;  movups H,park;  movups source,H;  op park,H
+
+	`park` is the DESTINATION's slot for `lanemem` -- the operation
+	overwrites its upper half, so nothing lives there -- and the block's
+	spare slot where the destination is also the source (`lane`, or a
+	`lanemem` whose two registers share one). A slot is aligned wherever
+	the image declares it (`slot_arithmetic_safe`), so this needs that
+	declaration and the per-thread block. The operands are not exchanged,
+	because swapping a float add's would change which NaN comes out
+	(`EXACTLY_COMMUTATIVE`). Starfield's default build had 75 `lanemem`
+	upper halves among its 243 stub operands on program data, and
+	EOSSDK-Win64-Shipping.dll 260 of 304, most of them `lane`. Finding 341.
+	"""
+	if block is None or park is None or park == source \
+			or not slot_arithmetic_safe() \
+			or not inplace.ALIGN_GUARD or rip_operand(tail):
+		return None
+	narrow = dict(vex, L=0)
+	moved = inplace.offset_operand(tail, SLOT)
+	if moved is None or not inplace.needs_alignment(narrow, moved):
+		return None
+	extra = addressing_bytes(moved)
+	if len(moved) < 2 + extra:
+		return None
+	load = inplace.sse_encoding(
+		dict(vex, map=1, pp=0, W=0, R=helper >> 3, L=0),
+		bytes([0x10, (moved[1] & 0xC7) | ((helper & 7) << 3)])
+		+ moved[2:2 + extra])
+	register = block[0]
+	operate = inplace.sse_encoding(
+		dict(narrow, X=0, B=register >> 3),
+		bytes([moved[0], 0x80 | ((helper & 7) << 3) | (register & 7)])
+		+ struct.pack("<i", base + park * SLOT) + moved[2 + extra:])
+	if load is None or operate is None:
+		return None
+	out = bytearray(load)
+	out += span_slot_move(helper, True, base, park, block, at + len(out))
+	out += span_slot_move(helper, False, base, source, block, at + len(out))
+	out += operate
+	return bytes(out)
+
+
 def span_slot_move(helper, save, base, slot, block, at):
 	"""Move `helper` to or from slot `slot`, wherever the slots live.
 
@@ -8021,11 +8097,43 @@ def lower_ymm_span(entries, base, helper, at, pool, block=None,
 				                     delta, address, encoding,
 				                     at + len(body))
 
+			# **An operand legacy SSE needs aligned goes through a
+			# register or the spare slot**, as `parked_high` does for a
+			# plain lane: VEX never asked for the alignment. The low half
+			# of 213 and 132 loads it into the helper, which is idle until
+			# the upper half; 231's low half and every upper half park it
+			# in the spare slot first, while the helper is still free, and
+			# take the slot as the operand, so no operation's order moves.
+			# Starfield's default build wrote `addps (%rdx),%xmm3` here.
+			# Finding 341.
+			guard = inplace.ALIGN_GUARD and not rip_operand(tail)
+			park = spare_slot(block) if guard and slot_arithmetic_safe() \
+				else None
+
+			def staged(reg, delta):
+				return load_operand(vex, tail, reg, delta)
+
+			def parked_mem(delta):
+				piece = staged(helper, delta)
+				if piece is None:
+					return None
+				return piece + span_slot_move(helper, True, base, park,
+				                              block, at + len(body)
+				                              + len(piece))
+
 			if order == "213":		# D = S1 op* D . mem
 				body += encode_rr(prefix, mul, low_dst, low_s1)
-				piece = at_mem(combine, joint, low_dst, 0)
+				if guard and staged(helper, 0) is not None:
+					body += staged(helper, 0)
+					piece = encode_rr(joint, combine, low_dst, helper)
+				else:
+					piece = at_mem(combine, joint, low_dst, 0)
 			elif order == "132":		# D = D op* mem . S1
-				piece = at_mem(mul, prefix, low_dst, 0)
+				if guard and staged(helper, 0) is not None:
+					piece = staged(helper, 0) + encode_rr(
+						prefix, mul, low_dst, helper)
+				else:
+					piece = at_mem(mul, prefix, low_dst, 0)
 				if piece is None:
 					return refuse("FMA low half cannot reach its operand")
 				body += piece
@@ -8033,8 +8141,15 @@ def lower_ymm_span(entries, base, helper, at, pool, block=None,
 			else:
 				# 231, and the same move-back as `lanereg3`: the
 				# destination is the addend, and only addition commutes.
-				body += encode_rr(None, MOVAPS, helper, low_s1)
-				piece = at_mem(mul, prefix, helper, 0)
+				parked = parked_mem(0) if park is not None else None
+				if parked is not None:
+					body += parked
+					body += encode_rr(None, MOVAPS, helper, low_s1)
+					piece = span_slot_op(prefix, mul, helper, base, park,
+					                     block)
+				else:
+					body += encode_rr(None, MOVAPS, helper, low_s1)
+					piece = at_mem(mul, prefix, helper, 0)
 				if piece is None:
 					return refuse("FMA low half cannot reach its operand")
 				body += piece
@@ -8050,6 +8165,16 @@ def lower_ymm_span(entries, base, helper, at, pool, block=None,
 			# needs to accumulate into and then names the other by
 			# address. 231 accumulates in the SOURCE's copy and adds
 			# the destination's slot, which is why its load differs.
+			parked = parked_mem(SLOT) if park is not None else None
+			if parked is not None:
+				body += parked
+
+			def high_mem(opcode, pfx):
+				if parked is not None:
+					return span_slot_op(pfx, opcode, helper, base, park,
+					                    block)
+				return at_mem(opcode, pfx, helper, SLOT)
+
 			load = second if order == "231" else slot
 			body += span_slot_move(helper, False, base, load, block,
 			                       at + len(body))
@@ -8057,12 +8182,12 @@ def lower_ymm_span(entries, base, helper, at, pool, block=None,
 				piece = span_slot_op(prefix, mul, helper, base, second,
 				                     block)
 			else:				# 132 and 231 multiply by memory
-				piece = at_mem(mul, prefix, helper, SLOT)
+				piece = high_mem(mul, prefix)
 			if piece is None:
 				return refuse("FMA high half cannot reach its operand")
 			body += piece
 			if order == "213":
-				piece = at_mem(combine, joint, helper, SLOT)
+				piece = high_mem(combine, joint)
 			elif order == "132":
 				piece = span_slot_op(joint, combine, helper, base,
 				                     second, block)
@@ -8096,9 +8221,19 @@ def lower_ymm_span(entries, base, helper, at, pool, block=None,
 			# The upper half reads SRC1's slot and writes the
 			# DESTINATION's, which are different slots -- the one thing
 			# that separates this from `lane`.
+			high_vex, high_tail = retarget(vex, tail, helper)
+			parked = None
+			if second_helper is None:
+				park = slot if slot != second else spare_slot(block)
+				parked = parked_high(high_vex, high_tail, helper, base,
+				                     park, second, block, at + len(body))
+			if parked is not None:
+				body += parked
+				body += span_slot_move(helper, True, base, slot, block,
+				                       at + len(body))
+				continue
 			body += span_slot_move(helper, False, base, second, block,
 			                       at + len(body))
-			high_vex, high_tail = retarget(vex, tail, helper)
 			# The helper holds the slot here, so the upper half loads
 			# through the second, where there is one. Finding 341.
 			piece = narrow_piece(high_vex, high_tail, SLOT, address,
@@ -8128,9 +8263,19 @@ def lower_ymm_span(entries, base, helper, at, pool, block=None,
 		if low is None:
 			return refuse("lane low half cannot be narrowed")
 		body += low
+		high_vex, high_tail = retarget(vex, tail, helper)
+		parked = None
+		if second_helper is None:
+			parked = parked_high(high_vex, high_tail, helper, base,
+			                     spare_slot(block), slot, block,
+			                     at + len(body))
+		if parked is not None:
+			body += parked
+			body += span_slot_move(helper, True, base, slot, block,
+			                       at + len(body))
+			continue
 		body += span_slot_move(helper, False, base, slot, block,
 		                       at + len(body))
-		high_vex, high_tail = retarget(vex, tail, helper)
 		piece = narrow_piece(high_vex, high_tail, SLOT, address,
 		                     len(encoding), at + len(body),
 		                     scratch=second_helper)
@@ -9695,11 +9840,29 @@ def unit_candidate(instructions, plain, index, blocked, home,
 	# block scratch slot is the somewhere, claimed here so the mover and
 	# the stash cannot hand it out too. Both of Starfield's negated FMA
 	# root blamers are 231 and had exactly one helper. Finding 329.
+	#
+	# **And a lane member with one helper parks its operand there.** Its
+	# upper half takes `mem+16` as a packed operand, which legacy SSE
+	# faults on unless it is aligned, and with no second helper to load it
+	# through, the spare slot is where it waits. See `parked_high`.
+	# Finding 341.
+	def parks(kind, position):
+		if kind not in ("lane", "lanemem"):
+			return False
+		encoding = instructions[position][1]
+		vex = inplace.decode_vex(encoding)
+		if vex is None:
+			return False
+		tail = encoding[vex["length"]:]
+		return len(tail) > 1 and (tail[1] >> 6) != 3 \
+			and not rip_operand(tail)
+
 	product_slot = None
 	if len(helpers) == 1 and any(
-			kind in ("lanereg3", "lanemem")
-			and instructions[position][2] in FMA_SPAN_FORMS
-			and FMA_PATTERN.match(instructions[position][2]).group(1) == "n"
+			(kind in ("lanereg3", "lanemem")
+			 and instructions[position][2] in FMA_SPAN_FORMS
+			 and FMA_PATTERN.match(instructions[position][2]).group(1) == "n")
+			or parks(kind, position)
 			for kind, position, _r in members):
 		free_slots = [i for i in range(TLS_SLOTS) if i not in claimed]
 		if free_slots:
