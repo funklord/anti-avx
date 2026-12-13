@@ -14405,6 +14405,12 @@ passes `verify`, 385,529 -> 181,403 VEX: the `jmp` lands on `0x1404eb8a7`'s own
 instruction, which stays VEX -- the window at `0x1404eb89e` takes the `vmulps` before
 it, so the hammock no longer fits -- one survivor more for an image that is correct.
 
+Its other six failures were the 128-bit FMA lowering's addend in memory in the 213
+order, `D = S1*D + mem`, emitted as `addps mem,scratch` with the product in the one
+scratch. The product is now formed in the destination, one of its factors, and the
+scratch loads the addend, with the same two-NaN caveat for the multiply's order.
+Fixture `unalignedfma213` in `check-pe`: 77, 5 before.
+
 ### Finding 387 -- a full header grows, and an empty callback array gets one of its own
 
 **Rewriting the DLLs Starfield ships found two faults the game itself never showed.**

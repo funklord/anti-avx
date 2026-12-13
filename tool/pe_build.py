@@ -4245,6 +4245,33 @@ block:	.float 0.0, 0.0, 3.0, 5.0, 1.0, 1.0
 """)
 
 
+# **And its addend in memory**: `vfmadd213ps (%rax),%xmm2,%xmm1` is
+# `xmm1 = xmm2*xmm1 + mem`, lowered as `addps (%rax),scratch`. Lanes 0
+# and 1: 2*1+3 = 5 and 4*1+5 = 9, and 5 + 9 + 63 = 77. Finding 388.
+PROGRAMS["unalignedfma213"] = (77, """
+	.text
+	.globl _start
+_start:
+	subq	$40, %rsp
+	leaq	block+8(%rip), %rax
+	vmovups	source(%rip), %xmm2
+	vmovups	ones(%rip), %xmm1
+	vfmadd213ps (%rax), %xmm2, %xmm1
+	vcvttss2si %xmm1, %eax
+	vshufps	$0x55, %xmm1, %xmm1, %xmm3
+	vcvttss2si %xmm3, %ecx
+	addl	%ecx, %eax
+	addl	$63, %eax
+	addq	$40, %rsp
+	ret
+func_end:
+	.p2align 4
+source:	.float 2.0, 4.0, 1.0, 1.0
+ones:	.float 1.0, 1.0, 1.0, 1.0
+block:	.float 0.0, 0.0, 3.0, 5.0, 1.0, 1.0
+""")
+
+
 # **A backward hammock whose site borrows.** `0x141b5758d` in Starfield:
 # `vcomiss; jbe` over a `vdivss` arm, joining on a `vmaxss` whose result
 # replaces its second source, so it needs a scratch -- and with every xmm

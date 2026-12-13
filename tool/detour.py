@@ -594,6 +594,21 @@ def lower_fma(vex, tail, mnemonic, scratch, address=0, encoding=b"", at=0,
 	# factors are NaNs and the addend is not one, beside two roundings this
 	# lowering already accepts. Starfield's last ten program-data hazards
 	# were this shape. Finding 388.
+	# **And a packed addend in memory, in the 213 order, the other way
+	# round**: the product is formed in the destination, which is one of its
+	# factors, and the scratch loads the addend -- `addps mem,scratch` was
+	# the hazard. Medieval Dynasty's build had six. The same two-NaN caveat
+	# as above, for the multiply's order. Finding 388.
+	if addend is MEMORY and order == "213" and not scalar and not negated \
+			and operation in ("madd", "msub") and inplace.ALIGN_GUARD \
+			and not rip_relative(tail):
+		load = load_operand(vex, tail, scratch, 0)
+		if load is not None:
+			body += encode_rr(prefix, multiply, destination, source1)
+			body += load
+			body += encode_rr(prefix, add if operation == "madd"
+			                  else subtract, destination, scratch)
+			return bytes(body)
 	staged = None
 	if factors[1] is MEMORY and not scalar and inplace.ALIGN_GUARD \
 			and not rip_relative(tail):
