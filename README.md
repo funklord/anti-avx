@@ -226,6 +226,17 @@ code it carries, most first, which is where to start when it is not
 obvious which file crashes. A count is not proof the code runs: a library
 may keep its AVX behind its own CPU check.
 
+```sh
+./anti-avx --check FILE
+```
+
+asks whether one of them needs rewriting at all: it walks the direct calls
+from the entry point and the exports and reports what share of the
+functions it reaches use VEX. An AVX baseline build such as Starfield is
+far above 2%; a game that only dispatches to AVX, and runs on a CPU without
+it already, is far below. Exit status 1 means it needs rewriting. It is
+evidence rather than proof.
+
 The Makefile drives the same steps one at a time, for working on the tool:
 
 ```sh

@@ -80,7 +80,7 @@ DEPS       = $(OBJS:.o=.d) $(TEST_OBJS:.o=.d)
 .PHONY: all test check style style-source style-tool style-docs verify check-verify \
         check-f16c \
         check-f16c-exhaustive check-f16c-oracle check-fmaddsub check-permil \
-        check-isa check-mingw \
+        check-isa check-mingw check-reach \
         scan report \
         coverage disassemble patch patch-plan patch-verify detour bench outside \
         placement check-aliasing check-lowering scratch-check check-pe \
@@ -1817,6 +1817,20 @@ $(BUILD_DIR)/mingw-front.exe: $(BUILD_DIR)/mingw-symbols.exe anti-avx \
                               tool/detour.py tool/patch.py tool/resync.py
 	./anti-avx $< $@
 
+# **Whether an image needs the rewrite, asked of a pair whose answer is
+# known.** gcc's `-mavx2` build is a baseline one and must be called so; its
+# rewrite holds no VEX and must not be. The games measured in tool/reach.py
+# are not in the tree, so this pair is what the gate can hold it to.
+# Finding 389.
+check-reach: $(BUILD_DIR)/mingw-avx2.exe $(BUILD_DIR)/mingw-rewritten.exe
+	@./anti-avx --check $(BUILD_DIR)/mingw-avx2.exe > $(BUILD_DIR)/reach-avx2.log; \
+	  test $$? = 1 || { cat $(BUILD_DIR)/reach-avx2.log; \
+	    echo "check-reach: the -mavx2 build was not called a baseline build"; exit 1; }
+	@./anti-avx --check $(BUILD_DIR)/mingw-rewritten.exe > $(BUILD_DIR)/reach-sse.log; \
+	  test $$? = 0 || { cat $(BUILD_DIR)/reach-sse.log; \
+	    echo "check-reach: the rewritten build was called one"; exit 1; }
+	@echo "check-reach: the -mavx2 build needs rewriting and its rewrite does not"
+
 check-mingw: $(BUILD_DIR)/mingw-rewritten.exe $(BUILD_DIR)/mingw-sse.exe \
              $(BUILD_DIR)/mingw-symbols.exe $(BUILD_DIR)/mingw-front.exe \
              $(BUILD_DIR)/mingw-clang-sse.exe $(BUILD_DIR)/mingw-host.exe \
@@ -2154,6 +2168,7 @@ help:
 	@echo '  check-permd'
 	@echo '              the vpermd cross-lane helper, all 8^8 permutations'
 	@echo '  check-isa   prove the built object has no AVX, EVEX or F16C'
+	@echo '  check-reach whether an image needs the rewrite, on a known pair'
 	@echo '  scan        reproduce project.md from $$(TARGET) into $$(BUILD_DIR)'
 	@echo '  coverage    which VEX sites have a lowering rule, and the gaps'
 	@echo '  disassemble ddisasm over $$(TARGET), under prlimit bounds'

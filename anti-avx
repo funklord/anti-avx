@@ -3,6 +3,7 @@
 
     anti-avx [OPTIONS] INPUT.exe OUTPUT.exe
     anti-avx --survey DIRECTORY
+    anti-avx --check FILE
 
 INPUT is an x86-64 Windows executable built with /arch:AVX or /arch:AVX2.
 OUTPUT is the same program with every VEX instruction a CPU without AVX can
@@ -14,6 +15,12 @@ DIRECTORY with its count of VEX instructions in .text, most first, and
 flags one still wrapped in Steam's DRM. A count is not proof the code
 runs -- a library may keep AVX behind its own CPU check -- but a file with
 none needs nothing, and the one that crashes is usually near the top.
+
+`--check` asks the next question: whether a file's VEX runs whatever the
+CPU, or only where a CPU test chose it. It walks the direct calls from the
+entry point and the exports through each function's straight-line code,
+and reports any VEX met there -- evidence the file needs rewriting. Meeting
+none is not proof; see tool/reach.py. Exit status 1 means found, 0 not.
 
 Options:
   --keep-work     keep the working directory (the listing and logs)
@@ -176,6 +183,13 @@ def survey(directory):
 def main(argv):
 	keep = "--keep-work" in argv
 	verify = "--no-verify" not in argv
+	if argv[:1] == ["--check"]:
+		if len(argv) != 2 or not Path(argv[1]).is_file():
+			return fail("--check takes one file")
+		if shutil.which("objdump") is None:
+			return fail("objdump is not installed; it comes with binutils")
+		return subprocess.run([sys.executable, str(TOOL / "reach.py"),
+		                       argv[1]]).returncode
 	if argv[:1] == ["--survey"]:
 		if len(argv) != 2 or not Path(argv[1]).is_dir():
 			return fail("--survey takes one directory")

@@ -9,7 +9,7 @@ Static rewriting of x86-64 PE binaries built with a whole-program `/arch:AVX` or
 games and fixed what they exposed. **Before that (2026-11-19):** the game folder holds the full `--fma=exact` build for a test;
 the holder then wants the faster default back, built at `build/Starfield-default.exe` --
 Finding 384's last paragraph has the swap. Open: whether Findings 385 and 386 hold under
-Windows' loader (Open questions). Latest work: Findings 384 to 388.
+Windows' loader (Open questions). Latest work: Findings 384 to 389.
 
 **Status:** the rewriter works. `tool/detour.py` rewrites **804,925 of 804,948 VEX
 sites -- 99.99%** -- through 202,911 detours, and every `make detour-verify` invariant
@@ -14186,6 +14186,40 @@ number that is easy to compute is not thereby the number the claim needs.
 **`make check` was green throughout.** Nothing in the suite exercises a borrowing run with a
 clashing passenger, which is why the fixture had to come from outside it.
 
+### Finding 389 -- whether an image needs the rewrite at all, asked early
+
+**The holder asked for it after Finding 388** (2026-12-13): a non-exhaustive check that
+a game has no SSE path, as Starfield has none, which "is likely to trigger quite early".
+The VEX share `--survey` ranks by cannot answer it: EVERSPACE 2 is 3.5% VEX and runs on
+this Xeon unmodified, because a multi-target image's VEX is all behind a CPU dispatch.
+
+**`anti-avx --check FILE` asks where the VEX is reached from instead** (`tool/reach.py`).
+From the entry point and the exports it walks the direct-call graph through every
+function's whole body and counts the reached functions that hold VEX. In a baseline
+build that is a large share of everything reachable; in a dispatching one, only the
+few dispatch helpers and kernels a direct call happens to reach. Measured:
+
+    Starfield                                   47.6%   needs it
+    mingw -mavx2 fixture, clang -mavx2 fixture   5.3%, 6.1%
+    nacl64 (EXCALIBURIAN!!)                      0.84%  runs without AVX
+    Medieval Dynasty                             0.54%
+    Satisfactory's engine DLL                    0.44%
+    coreclr (CryoFall)                           0.38%
+    EOSSDK (CryoFall)                            0.28%
+
+So the threshold is 2%, about six times from either side; EVERSPACE 2 was not measured
+this way. The first version followed only each function's straight-line prefix, up to
+its first conditional branch, and reported VEX met there: it found Starfield's four, all
+in exported functions, and nothing in the six that run -- **and nothing in the
+`-mavx2` fixture either**, whose C runtime branches within three functions of the
+entry. That is kept as the concrete evidence the check prints, beside the share.
+
+**A verdict either way is evidence, not proof**: indirect calls and C++ static
+initializer tables are not followed, and a build could dispatch most of its code and
+still run some VEX unconditionally. `check-reach` holds it to the one pair in the tree
+whose answer is known: the `-mavx2` fixture needs rewriting and its rewrite does not.
+A full Starfield-sized check takes about as long as `objdump` and one walk.
+
 ### Finding 388 -- three images Starfield never was, and what each refused
 
 **Rewriting real images from other games found three faults, every one stopped by
@@ -14370,8 +14404,8 @@ multi-target image's other targets**: the DLL holds 23,706 EVEX instructions and
 `cpuid`/`xgetbv` sites in 9 functions, and the survivors read as the same kernels for
 AVX, AVX2 and AVX-512 -- `vmaskmovps` 3,030, `vgatherqps`/`vgatherdps` 1,160, `vtestps`
 1,355, mask-register `kmovq`/`kortestb`/`kandb` 2,393 -- the shape of ISPC's per-target
-compilation, which Unreal uses, chosen at run time. Which of them a CPU without AVX
-could select was not read; the strings are stripped, so the dispatch is unnamed.
+compilation, which Unreal uses, chosen at run time. None of them is selected on a CPU
+without AVX: the game runs on this machine unmodified (the holder, 2026-12-13).
 
 **EVERSPACE 2 and Medieval Dynasty found three more -- as test material, not as
 targets.** The holder points out (2026-12-13) that every one of these games runs on
