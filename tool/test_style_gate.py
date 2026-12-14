@@ -427,6 +427,35 @@ class EndToEnd(unittest.TestCase):
 		self.assertNotEqual(rc, 0)
 
 
+class PinnedListSaysWhatItLeavesOut(unittest.TestCase):
+	"""A tree naming indent_suffixes replaces the shipped list, so a suffix
+	added to it later stops at that tree's config. respec pinned its list
+	to add `.l`, and `.sh` never reached it. The pass line names what a
+	shipped suffix would have gated and the tree's lists do not."""
+
+	def gate_out(self, config: str) -> tuple[int, str]:
+		with tempfile.TemporaryDirectory() as d:
+			root = Path(d)
+			(root / ".style-gate.toml").write_text(config)
+			(root / "a.c").write_text("int f(void) {\n\treturn 0;\n}\n")
+			(root / "b.sh").write_text("f() {\n    true\n}\n")
+			gate = Path(__file__).resolve().parent / "style_gate.py"
+			r = subprocess.run([sys.executable, str(gate), "check"],
+			                   cwd=root, capture_output=True, text=True)
+			return r.returncode, r.stdout
+
+	def test_pinned_list_names_the_left_out_script(self) -> None:
+		rc, out = self.gate_out('floor = 0.1\nindent_suffixes = [".c"]\n')
+		self.assertEqual(rc, 0, out)
+		self.assertIn("1 file(s) not checked", out)
+		self.assertIn("(.sh)", out)
+
+	def test_shipped_lists_gate_it_and_say_nothing(self) -> None:
+		rc, out = self.gate_out("floor = 0.1\n")
+		self.assertNotEqual(rc, 0)  # the space-indented script is read
+		self.assertNotIn("not checked", out)
+
+
 class GitDiscovery(unittest.TestCase):
 	"""discover()'s git path, against a real repository and a broken one.
 

@@ -393,8 +393,9 @@ def in_git_repo(root: Path) -> bool:
 	return False
 
 
-def discover(root: Path, cfg: Config) -> tuple[list[Path], int]:
-	"""Every file this project owns, and the raw count it was filtered from.
+def discover(root: Path, cfg: Config) -> tuple[list[Path], int, dict[str, int]]:
+	"""Every file this project owns, the raw count it was filtered from, and
+	how many files of each shipped suffix the tree's config leaves out.
 
 	The raw count is the second return because the collapse floor needs a
 	baseline the failure modes cannot touch. Everything between the git call
@@ -469,6 +470,7 @@ def discover(root: Path, cfg: Config) -> tuple[list[Path], int]:
 	exclude = {e for e in raw_exclude if not any(c in e for c in "*?[")}
 	exclude_globs = [e for e in raw_exclude if any(c in e for c in "*?[")]
 	kept = []
+	left_out: dict[str, int] = {}
 	for path in paths:
 		if not path.is_file():
 			continue
@@ -486,7 +488,21 @@ def discover(root: Path, cfg: Config) -> tuple[list[Path], int]:
 			continue
 		if wants_text(path, cfg) or wants_indent(path, cfg):
 			kept.append(path)
-	return sorted(set(kept)), len(paths)
+		elif path.suffix in SHIPPED_SUFFIXES:
+			left_out[path.suffix] = left_out.get(path.suffix, 0) + 1
+	return sorted(set(kept)), len(paths), left_out
+
+
+# Every suffix the shipped lists gate. A tree that names indent_suffixes or
+# text_suffixes REPLACES the shipped list rather than extending it, so a
+# suffix added here later never reaches it: respec pinned indent_suffixes
+# on 2026-10-25 to add `.l`, and `.sh`, added on 2026-11-23, stopped at
+# its config without a word. No tree had a file the change missed when
+# measured (2026-12-14), which is when a silent gap is cheapest to make
+# loud: discover() counts, by suffix, what a shipped suffix would have
+# taken and the tree's lists did not, and the pass line says so.
+SHIPPED_SUFFIXES = frozenset(DEFAULTS["indent_suffixes"]) | frozenset(
+	DEFAULTS["text_suffixes"])
 
 
 def wants_indent(path: Path, cfg: Config) -> bool:
@@ -2822,10 +2838,11 @@ def main(argv: list[str]) -> int:
 	cfg = load_config(root)
 	if mode in ("index", "cites"):
 		return lookup(mode, root, cfg, [str(p) for p in explicit])
+	left_out: dict[str, int] = {}
 	if explicit:
 		files, raw = explicit, 0
 	else:
-		files, raw = discover(root, cfg)
+		files, raw, left_out = discover(root, cfg)
 
 	if mode == "docs":
 		counts: dict[str, int] = {}
@@ -2957,6 +2974,10 @@ def main(argv: list[str]) -> int:
 	              and not has_fixer(f))
 	note = (f" ({partial} without the column rule, which needs a parser "
 	        f"this tool does not have)" if partial else "")
+	if left_out:
+		note += (f"; {sum(left_out.values())} file(s) not checked, their "
+		         f"suffix ({' '.join(sorted(left_out))}) shipped but left "
+		         f"out of this tree's indent_suffixes and text_suffixes")
 	print(f"style-gate: {len(files)} file(s) pass: whitespace and "
 	      f"indentation{note}")
 	return 0
