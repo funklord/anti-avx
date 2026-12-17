@@ -11930,16 +11930,20 @@ already built and tested for the case.
 Everything below is what a fresh start needs and none of it is derivable from the
 code quickly.
 
-### Where it stands, 2026-10-09
+### Where it stands, 2026-12-17
 
-    default build                            25 re-measured   (Finding 379)
+    default build                             0 of the program's own (Finding 393)
     with --teb-scratch=off                2,337 as of 09-22    (Finding 309)
     with --teb-scratch=<offset>           2,526 as measured   (see below)
     previous default (--shadow-regs=off)  5,691 as measured   (see below)
 
-**804,923 of 804,948 VEX sites, 99.99%, through 202,983 detours**, and 164 further
-VEX-prefixed sequences decode to nothing and are not instructions. All nineteen
-`verify` checks pass. The one that asked whether a surviving 256-bit read takes an
+**Every AVX and AVX2 instruction of Starfield is lowered, through 202,934 detours.**
+`verify` counts 804,953 -> 7, and the seven are `kmovq` and `kmovd`, AVX-512's and behind
+its own CPU test, and five places where data decodes as an instruction: three in the
+constants at `0x142c4079a`, and two in switch tables, at `0x140d35710` and
+`0x140c55716`. A further 164
+VEX-prefixed sequences decode to nothing and are not instructions. Every
+`verify` check passes. The one that asked whether a surviving 256-bit read takes an
 upper half the rewrite left stale is skipped by default since Finding 340, and says so. Re-derive the share from `build/text.asm` rather than
 quoting it: this line has twice carried a rewritten count from one configuration
 beside a frontier from another.
@@ -14212,6 +14216,110 @@ made with only this fix differs in 92 of its 202,928 stubs, and the installed bu
 right in all of them. 48 had saved the register and put it back; in the other 44 it was
 free, 38 by a walk of every path and six read by hand. They differ because the scan now
 also sees that `vxorps %xmm12,%xmm0,%xmm1` overwrites `xmm1`, which it had not.
+
+### Finding 394 -- what compilers write in loops gets a lowering of its own
+
+**Eigen showed which of Finding 393's forms are common**: of the 931 windows `whole` had
+there, most were `vbroadcastsd` from a register, `vpermilpd`, `vpbroadcastq`, `vpermpd`,
+`vpermilps` and `vbroadcastf128`, in loops. Those are `unit` shapes now. Every broadcast is
+`lower_broadcast`'s, from `BROADCASTS`, with as many spreads as its element needs;
+`vpermilps` and `vpermilpd` by an immediate are a `shufps` or `shufpd` of the register with
+itself; `vpblendd` is `pblendw` with each bit doubled; and `vpermq` and `vpermpd` from a
+register are a `shufpd` for each output half, of whichever input halves its two quadwords
+come from. `vmovsldup`, `vmovshdup` and `vmovddup` joined `LANE_UNARY`.
+
+`whole` is left with 426 windows in Eigen and 36, from about 170, in the program of codecs
+and hashes: `vpermd`, per-element shifts, gathers and sites lost to their neighbours.
+
+### Finding 393 -- every form AVX2 has, and what the ones nobody had met were doing
+
+**The scope was "any `/arch:AVX2` image" and the evidence was Starfield's.** Every
+lowering here was written for a site somebody met, so the question a user with another
+program asks had never been put: which AVX2 instructions does the rewriter leave, or get
+wrong? `tool/avx2_forms.py` puts it (`make check-forms`). One small function per form and
+per way its operands can coincide, compiled from one text as a static ELF, which qemu
+runs as written, and as a Windows program, which `./anti-avx` rewrites and wine runs on
+this CPU; both print a digest of every register, flag and byte of memory.
+
+**The first run over 1,791 forms left 513 in VEX and computed 19 wrongly, with `verify`
+passing.** The wrong ones, none of them in Starfield:
+
+- `op $imm,%ymmD,%ymmS,%ymmD` -- `vshufps`, `vshufpd`, `vblendps`, `vblendpd`,
+  `vpalignr`, `vpblendw`, `vdpps`, `vmpsadbw` where the destination is also the second
+  source. `immreg3` copied S over D before reading it: S combined with itself.
+- 256-bit `vpblendvb`, lowered as `blendvpd`: whole quadwords by the sign of each.
+
+Widening the table to the 128-bit and scalar forms, all 32 compare predicates and the FMA
+family found two more: a `vfnmsub213ps` whose addend is in memory was still `subps` on
+memory nothing aligns, which `verify` did refuse, and `vpcmpistri` was taken to write the
+register it only reads, which zeroed that register's upper half.
+
+**What has no SSE form is done on values laid out in memory** (`tool/whole.py`). The
+operands are written whole to a stack frame, the result is formed there an element at a
+time, and read back into the register and its slot: gathers, masked moves, per-element
+shifts, cross-lane permutes, the byte, word and quadword broadcasts, dword blends, F16C
+in integer arithmetic, `vptest` and its kin, the compare predicates SSE lacks. Each was
+"AVX2 gather -- no SSE analogue" or one like it in `lower.py`, a reason to refuse the
+image. It needs the per-thread block and nothing from the site, and it keeps every slot,
+so it also does the ordinary forms the other strategies decline -- for register pressure,
+for a neighbour that will not move, for a window lost to an overlap. `place_stubs` offers
+it the sites a first placement lost and places again.
+
+It is slow: 270 bytes a site against 50 for a `unit` window. It is offered last for that
+reason, and `--whole=first` offers it everything, which is how the harness holds each of
+its operations to qemu. The 232-byte frame is described in the stub's unwind record by
+`UWOP_ALLOC_LARGE`, and `verify`'s stack walk reads it.
+
+**And a block pointer may be saved on the stub's own stack** where nothing is dead, the
+caller lent no home space and the image gives no TEB slot -- every image that does not
+import `TlsAlloc` and two more. SQLite built with `-march=haswell` has 190 such sites.
+
+**All 5,278 forms now come through, none left and none wrong, both ways.** The reference
+for `rcp` and `rsqrt` is neither: each CPU has its own table, so those are rewritten and
+not compared. The FMA forms are given finite numbers whose products are exact; what two
+roundings and several NaNs do is Finding 384's. The 336 single-precision ones are done
+again under `--fma=exact` on numbers that do round, and agree with the hardware's one
+rounding; before `whole` had the helpers, 66 of them were left in VEX there.
+
+**Real programs, built with `-O3 -march=haswell` and rewritten** (2026-12-17, not in the
+tree): SQLite 3, 8,217 VEX to none, printing what its SSE build prints for a run
+of joins, aggregates, windows and updates; and an Eigen 3 program -- products, LU, QR, Cholesky, SVD, eigenvalues in
+float, double and complex, 46,614 VEX to none -- whose 320 lines match the same source run
+under qemu except those through `sin`, `cos`, `tanh` and one SVD. The first three were
+shown to be each platform's own C library's, value for value, and `hypot`, which that SVD
+calls, gives another last bit for one pair in seven between the two. One more line
+differed until Finding 395. Eigen's fast `sqrt` had to be turned off, starting as
+it does from the CPU's `rsqrtps`. And one of hashes and codecs -- xxHash, BLAKE2b,
+X25519, ChaCha20, Argon2, deflate, JPEG and PNG -- 8,831 VEX to none, as its SSE build
+prints.
+
+### Finding 392 -- the integer half of an AVX2 baseline
+
+**`/arch:AVX2` licenses BMI1, BMI2, LZCNT and MOVBE too, and the rewriter left them all.**
+Finding 382 had counted and named them. Starfield has none but 106 `tzcnt`, so it never
+mattered there; `-march=haswell` and `-march=x86-64-v3` write them in any loop with a
+shift, a rotate or a bit count. Most fault on a CPU without them. `lzcnt` is worse: it is
+read as `bsr` and gives another answer for every input.
+
+`tool/scalar.py` lowers each to what does the same on any x86-64, in every register and
+every flag the architecture defines. The flags are the difficulty: `shlx` and its kind
+exist to leave them alone and every older shift writes them, so the lowering sits between
+a `pushfq` and a `popfq` unless `flags_dead_after` finds the next instruction to touch
+them overwrites them all. Memory is read before `rsp` moves, into the destination, so a
+fault is taken with the right frame; where the destination is also the other source it
+cannot be, and that is the README's caveat.
+
+**`tzcnt` is lowered only in an image that holds one of the others.** It differs from `bsf`
+for a zero source alone, and a compiler told of no BMI still writes it, as `rep bsf`,
+where it knows the source is not zero. So an image holding nothing else of the kind was
+not compiled to rely on it, and Starfield's 106 -- each proved safe by hand -- stay.
+
+`make check-scalar` runs 10,600 arrangements of operands under qemu and natively as
+lowered, 48 inputs each, with the flags kept and with them dead, and a control that must be
+caught changing them. `make check-integers` is `fixture/mingw/integers.cpp` -- SHA-256, a
+bignum product, bit walks, variable-length fields, byte order -- built by gcc and clang for
+Haswell, rewritten, and printing what the SSE build prints; the same source with LZCNT
+alone runs unrewritten and prints something else.
 
 ### Finding 391 -- a register can be read by an instruction that does not name it
 
@@ -24139,9 +24247,10 @@ been re-taken since it was written.
 **In scope:** x86-64 PE (`pei-x86-64`), VEX-encoded 128-bit and scalar instructions,
 256-bit load/store, host baseline SSE4.2.
 
-**Out of scope (v1):** AVX-512, EVEX, `vgather*`/`vperm*`/`vpsrav*` and other
-AVX2-only ops with no SSE analogue, 32-bit PE, ELF, self-modifying code, packed
-executables.
+**Out of scope:** AVX-512, EVEX, 32-bit PE, ELF, self-modifying code, packed
+executables. AVX2's gathers, cross-lane permutes and per-element shifts were on this
+list and are lowered since Finding 393, as are the BMI, LZCNT and MOVBE an AVX2 baseline
+brings with it (Finding 392).
 
 > **F16C cannot be scoped out, and is not.** `vcvtph2ps`/`vcvtps2ph` appear in
 > ordinary compiler output with no dispatcher in front of them (Finding 10), so
@@ -24820,7 +24929,7 @@ crash at an unpredictable moment.
 | 2.5 | Strip Steam DRM with Steamless | `.bind` out of the way before rewriting | **DONE** — SteamStub 3.1 (x64), unpacked cleanly, OEP recovered |
 | 3 | Ddisasm round-trip of Starfield.exe with **no** modifications | Disassembly/reassembly is sound — was the biggest single risk, and is now worth a measured ~2,000 sites | **BLOCKED on memory, and off the critical path.** Needs ~90 GB; the machine has 47 (Finding 12). The PGO warning is a caution rather than a blocker (Finding 13). Milestone 4 was reached without it, and Finding 62 counts what it would still buy. |
 | 4 | Classes A/B/C/Z only (~97% of sites) | Still crashes, but later — measurable progress | **DONE for A/B/C/Z** — in place (Finding 14), by detour (Finding 15), with widened windows once the indirect targets were enumerated (Finding 16). **797,907 of 805,131 VEX sites, 99.1%** (Findings 24 to 138), with no Ddisasm and no relocation of existing code. The higher figures this row carried before were inflated by the 256-bit truncation of Finding 37. |
-| 5 | Y1 peephole + Class F | Covers 94% of 256-bit usage | **DONE, and past its scope.** The 256-bit work it named is lowered whole: copy pairs and zero fills in place, spans and units through per-thread slots, every Class F form including `maddsub` and `msubadd`, and under `--fma=exact` every single-precision FMA rounded once (Finding 384). Starfield keeps 25 of 804,948 sites, each behind a CPU gate (Finding 379). The history of how it got there -- Findings 37 to 44, 133 and on -- is in the findings, not here. |
+| 5 | Y1 peephole + Class F | Covers 94% of 256-bit usage | **DONE, and past its scope.** The 256-bit work it named is lowered whole: copy pairs and zero fills in place, spans and units through per-thread slots, every Class F form including `maddsub` and `msubadd`, and under `--fma=exact` every single-precision FMA rounded once (Finding 384). Starfield keeps none since Finding 393. The history of how it got there -- Findings 37 to 44, 133 and on -- is in the findings, not here. |
 | 6 | Y2 shadow + Class H helpers | Completeness | **DONE as a shadow; the helpers were not the route.** The Y2 shadow is `--shadow-regs=all`, every ymm upper half in a permanent per-thread slot, the default since Finding 287. The C helpers in `src/` stay as tested references; the rewriter inlines its sequences instead, because a stub that calls into code with no `.pdata` cannot be unwound (`--fma=exact`'s helpers carry their own records, Finding 384). The forms left unlowered -- the F16C and `vptest` sites among them -- are all inside Wwise kernels a capability test never selects here (*24 of the 33 left are behind a SIMD gate*). The rewrite now also reaches images it never saw: mingw and clang output (Findings 382 and 383), and the MSVC DLLs Starfield ships, whose survivors are likewise all gated (Finding 387). |
 
 **Milestone 3 was the go/no-go, and the project routed around it.** That sentence stood

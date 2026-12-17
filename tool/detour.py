@@ -68,8 +68,10 @@ import outside
 import patch as inplace
 import pe_image
 import resync
+import scalar
 import scratch as scratch_finder
 import targets as target_set
+import whole
 
 # A memory operand based on rsp; group 1 is its displacement if it has one.
 RSP_MEMORY = re.compile(r"(-?0x[0-9a-f]+)?\(%rsp\)")
@@ -600,13 +602,30 @@ def lower_fma(vex, tail, mnemonic, scratch, address=0, encoding=b"", at=0,
 	# factors, and the scratch loads the addend -- `addps mem,scratch` was
 	# the hazard. Medieval Dynasty's build had six. The same two-NaN caveat
 	# as above, for the multiply's order. Finding 388.
-	if addend is MEMORY and order == "213" and not scalar and not negated \
+	#
+	# The negated two go the same way. `vfnmsub213ps (%rax),...` was still
+	# emitted as `subps (%rax),scratch`, and `verify` refused the image.
+	# Finding 393.
+	if addend is MEMORY and order == "213" and not scalar \
 			and operation in ("madd", "msub") and inplace.ALIGN_GUARD \
-			and not rip_relative(tail):
+			and not rip_relative(tail) \
+			and not (negated and operation == "msub" and not SIGN_POOL):
 		load = load_operand(vex, tail, scratch, 0)
 		if load is not None:
 			body += encode_rr(prefix, multiply, destination, source1)
 			body += load
+			if negated and operation == "madd":
+				body += encode_rr(prefix, subtract, scratch, destination)
+				body += encode_rr(None, MOVAPS, destination, scratch)
+				return bytes(body)
+			if negated:
+				piece = encode_rip(
+					0x66 if kind[1] == "d" else None, b"\x0f\x57",
+					destination, pool + len(PERMIL_POOL)
+					+ (16 if kind[1] == "d" else 0), at + len(body))
+				if piece is None:
+					return None
+				body += piece
 			body += encode_rr(prefix, add if operation == "madd"
 			                  else subtract, destination, scratch)
 			return bytes(body)
@@ -1067,11 +1086,22 @@ def fma_span_exact(vex, tail, mnemonic, shape, slot, second, third, helper,
 #
 # vbroadcastsd is the exception, and not by cheating: movddup is SSE3, reads
 # exactly 64 bits, and duplicates them -- the whole instruction in one.
+#
+# A load that needs an immediate, `pinsrb` and `pinsrw`, reads its one
+# element and leaves the rest of the register, which the spreads overwrite.
+# A spread is `(prefix, opcode, immediate)` from the destination to itself.
+SPREAD_WORD = ((0xF2, b"\x0f\x70", 0), (0x66, b"\x0f\x70", 0))
 BROADCASTS = {
-	# mnemonic: (load prefix, load opcode, spread prefix, spread opcode)
-	"vbroadcastss": (0xF3, b"\x0f\x10", None, b"\x0f\xc6"),
-	"vbroadcastsd": (0xF2, b"\x0f\x12", None, None),
-	"vpbroadcastd": (0x66, b"\x0f\x6e", 0x66, b"\x0f\x70"),
+	# mnemonic: (load prefix, load opcode, load immediate, spreads)
+	"vbroadcastss": (0xF3, b"\x0f\x10", None, ((None, b"\x0f\xc6", 0),)),
+	"vbroadcastsd": (0xF2, b"\x0f\x12", None, ()),
+	"vpbroadcastq": (0xF2, b"\x0f\x12", None, ()),
+	"vpbroadcastd": (0x66, b"\x0f\x6e", None, ((0x66, b"\x0f\x70", 0),)),
+	"vpbroadcastw": (0x66, b"\x0f\xc4", 0, SPREAD_WORD),
+	"vpbroadcastb": (0x66, b"\x0f\x3a\x20", 0,
+	                 ((0x66, b"\x0f\x60", None),) + SPREAD_WORD),
+	"vbroadcastf128": (None, b"\x0f\x10", None, ()),
+	"vbroadcasti128": (None, b"\x0f\x10", None, ()),
 }
 
 
@@ -1618,6 +1648,23 @@ def encode_gpr_home(register, save, offset):
 	return encode_gpr_at(register, save, None, offset)
 
 
+def window_leaves_stack(home, start, window):
+	"""Whether nothing in a window names or moves `rsp`, nor leaves it.
+
+	Then a stub may stand sixteen bytes lower for the length of it.
+	"""
+	if home is None:
+		return False
+	plain = home[3]["plain"]
+	at = bisect.bisect_left(plain, (start,))
+	while at < len(plain) and plain[at][0] < start + window:
+		address, encoding, mnemonic, operands = plain[at]
+		if stack_bound((address, encoding, None, operands, mnemonic)):
+			return False
+		at += 1
+	return True
+
+
 def window_gpr_unnamed(home, start, window):
 	"""Volatile GPRs no instruction in the window NAMES, as numbers.
 
@@ -1807,7 +1854,10 @@ def block_off_xmm(block, mover, home, instructions, index, address,
 		# `offset(%rsp)`, so it consumes no home space and the caller
 		# need not have reserved any. Finding 280.
 		if TEB_SCRATCH is None:
-			return None
+			if not window_leaves_stack(home, address, window):
+				return None
+			return ((unnamed[0], unnamed[1], block[2], "stack", 0),
+			        home_used)
 		return ((unnamed[0], unnamed[1], block[2], "teb",
 		         teb_scratch_offset()), home_used)
 	return ((unnamed[0], unnamed[1], block[2], "home", lent + home_used),
@@ -2135,11 +2185,10 @@ def permil_select(start, scratch, destination, data, at, pool):
 
 
 def lower_broadcast(vex, tail, mnemonic, encoding, address, at):
-	"""vbroadcastss / vbroadcastsd / vpbroadcastd. Needs no scratch."""
+	"""The broadcasts of `BROADCASTS`, into one xmm. Needs no scratch."""
 	if vex["L"]:
 		return None			# 256-bit needs the Y representation
-	load_prefix, load_opcode, spread_prefix, spread_opcode = \
-		BROADCASTS[mnemonic]
+	load_prefix, load_opcode, load_immediate, spreads = BROADCASTS[mnemonic]
 	modrm = tail[1]
 	destination = (vex["R"] << 3) | ((modrm >> 3) & 7)
 
@@ -2148,11 +2197,14 @@ def lower_broadcast(vex, tail, mnemonic, encoding, address, at):
 		# The AVX2 register form. There is nothing to load; the value has
 		# to reach the destination before it can be spread across it.
 		source = (vex["B"] << 3) | (modrm & 7)
-		if spread_opcode is None:
-			return None		# movddup from a register is a different shape
-		if destination != source:
+		if not spreads:
+			# `movddup`, which reads a register's low quadword as it does
+			# memory's.
+			body += encode_rr(load_prefix, load_opcode, destination, source)
+		elif destination != source:
 			body += encode_rr(None, MOVAPS, destination, source)
 	else:
+		trailing = b"" if load_immediate is None else bytes((load_immediate,))
 		load = bytearray()
 		if load_prefix is not None:
 			load.append(load_prefix)
@@ -2164,19 +2216,19 @@ def lower_broadcast(vex, tail, mnemonic, encoding, address, at):
 		if rip_relative(tail):
 			# Relative to the end of the instruction, and the instruction
 			# has moved. There is no immediate on a broadcast, so the
-			# displacement is the last four bytes.
+			# displacement is the last four bytes -- before the one its
+			# load may have.
 			old = struct.unpack_from("<i", load, len(load) - 4)[0]
 			target = address + len(encoding) + old
-			displacement = target - (at + len(load))
+			displacement = target - (at + len(load) + len(trailing))
 			if not -(1 << 31) <= displacement < (1 << 31):
 				return None
 			load[len(load) - 4:] = struct.pack("<i", displacement)
-		body += load
+		body += load + trailing
 
-	if spread_opcode is not None:
-		# shufps $0 / pshufd $0: every lane takes element zero.
-		body += encode_rr(spread_prefix, spread_opcode, destination,
-		                  destination, 0x00)
+	# Every lane takes element zero.
+	for prefix, opcode, immediate in spreads:
+		body += encode_rr(prefix, opcode, destination, destination, immediate)
 	return bytes(body)
 
 
@@ -2190,6 +2242,63 @@ def encode_jump(from_end, to_address):
 	return bytes([JMP_REL32]) + struct.pack("<i", to_address - from_end)
 
 
+# **The integer instructions an AVX2 baseline brings with it** -- BMI1,
+# BMI2, LZCNT, MOVBE -- which `scalar` lowers. Addresses where no flag an
+# instruction leaves behind is read, so that its lowering need not save
+# them; filled by `collect`. Finding 392.
+FLAGS_DEAD = set()
+# **Whether `tzcnt` is lowered, which the image decides.** It is `bsf` on an
+# older CPU and differs for a zero source alone, and a compiler told of no
+# BMI still writes it, as `rep bsf`, where it knows the source is not zero.
+# So it is lowered only in an image holding some other one of these, which
+# is an image whose compiler was told. Starfield has 106 and nothing else,
+# each proved safe by hand (Finding 382).
+LOWER_TZCNT = False
+
+
+def is_scalar(encoding, mnemonic):
+	"""True for an integer instruction this rewrite has to lower."""
+	return mnemonic in scalar.MNEMONICS \
+		and (mnemonic != "tzcnt" or LOWER_TZCNT) \
+		and scalar.decode(encoding) is not None
+
+
+# Flags. An instruction reading none and writing none is passed over; one
+# not listed is taken to be that, except where it cannot be followed.
+FLAG_READERS = re.compile(
+	r"^(j(?!mp)|set|cmov|fcmov|adc|sbb|rcl|rcr|lahf|pushf|cmc|salc|into"
+	r"|loopn?e|lock|rep|\(bad\)|ret|iret|call|syscall|int)")
+FLAG_WRITERS = re.compile(
+	r"^((add|sub|cmp|test|and|or|xor|neg|imul|mul)[bwlq]?"
+	r"|v?u?comis[sd]|v?ptest|popcnt|andn|bzhi|bextr|blsr|blsmsk|blsi)$")
+
+
+def flags_dead_after(instructions, positions, index, limit=40):
+	"""True if nothing can read a flag as it stands after `index`.
+
+	Follows one path, through direct jumps, to an instruction that
+	overwrites them all. Whatever it cannot follow is a reader.
+	"""
+	position = index + 1
+	for _ in range(limit):
+		if not 0 < position < len(instructions):
+			return False
+		_address, _encoding, mnemonic, operands, _comment = \
+			instructions[position]
+		if FLAG_READERS.match(mnemonic):
+			return False
+		if FLAG_WRITERS.match(mnemonic):
+			return True
+		if mnemonic.startswith("jmp"):
+			target = scratch_finder.branch_target(operands)
+			position = positions.get(target) if target is not None else None
+			if position is None:
+				return False
+			continue
+		position += 1
+	return False
+
+
 def lower_vex(address, encoding, operands, mnemonic, at, scratch=None,
               pool=0, reasons=None):
 	"""Lower one VEX instruction for execution at `at`. Bytes, or None.
@@ -2200,6 +2309,11 @@ def lower_vex(address, encoding, operands, mnemonic, at, scratch=None,
 	AVX in the output, which is the one thing the whole exercise is for.
 	Inside a stub there is room, so it is lowered rather than refused.
 	"""
+	if is_scalar(encoding, mnemonic):
+		out = scalar.lower(encoding, address, at, address not in FLAGS_DEAD)
+		if out is None and reasons is not None:
+			reasons["lower: the integer instruction would not lower"] += 1
+		return out
 	vex = inplace.decode_vex(encoding)
 	if vex is None:
 		if reasons is not None:
@@ -4211,6 +4325,21 @@ def moved_instruction(entry, at, pool=0, reasons=None, clearing=False,
 	return out
 
 
+# **A `vzeroupper` taken along by a site that tracks no upper half.** Where
+# it stands it becomes a nop, so beside a plain site, or one `whole` does,
+# it becomes nothing. A region or a unit must not cross it, since what it
+# clears is what they carry, and they go on being refused one. In the place
+# of a passenger's scratch register. Finding 393.
+ELIDED = object()
+
+
+def beside(passenger):
+	"""`passenger`, as a window that tracks no upper half takes it."""
+	if passenger[4] != "vzeroupper":
+		return passenger
+	return passenger[:5] + (ELIDED, False)
+
+
 def moved_one(entry, at, pool=0, reasons=None, clearing=False,
               internal=None):
 	"""One swallowed instruction, re-encoded to execute at `at`.
@@ -4260,7 +4389,10 @@ def moved_one(entry, at, pool=0, reasons=None, clearing=False,
 		if reasons is not None:
 			reasons["a swallowed instruction is EVEX"] += 1
 		return None
-	if moved and moved[0] in (0xC4, 0xC5):
+	if scratch is ELIDED:
+		return b""
+	if moved and (moved[0] in (0xC4, 0xC5)
+	              or is_scalar(moved, moved_mnemonic)):
 		# The swallowed instruction is VEX as well. Lower it here rather
 		# than carry it across.
 		#
@@ -5599,7 +5731,12 @@ def ymm_alias(field):
 # and the shapes cannot drift apart.
 SLOT_SHAPES = ("extract", "extractmem", "insert", "insertmem", "perm2",
                "bcastmem", "bcastreg", "permmem", "permil", "regmove",
-               "lanemove", "lanemem")
+               "lanemove", "lanemem", "permquad")
+# **And mnemonics whose one shape is emitted as another instruction**, SSE
+# having no form of theirs: a permute within a lane is a shuffle of the
+# register with itself, and a blend of dwords one of words. Finding 394.
+EMITTED_AS = {("vpermilps", "immreg"), ("vpermilpd", "immreg"),
+              ("vpblendd", "immreg3")}
 
 # **The slot shape that is narrowed all the same.** `lanemem` copies src1
 # into the destination and then emits the instruction one width down, so
@@ -5708,7 +5845,7 @@ def upper_immediate(mnemonic, immediate):
 	return bytes([(immediate[0] >> shift) & 0xFF]) + immediate[1:]
 
 
-LANE_UNARY = frozenset(("vcvtdq2ps", "vcvtps2dq", "vcvttps2dq",
+LANE_UNARY = frozenset(("vmovsldup", "vmovshdup", "vmovddup", "vcvtdq2ps", "vcvtps2dq", "vcvttps2dq",
                         "vrcpps", "vrsqrtps", "vsqrtps", "vsqrtpd",
                         "vpabsb", "vpabsw", "vpabsd"))
 
@@ -5755,18 +5892,145 @@ HELPER_FREE = frozenset(("plain", "insert", "bcastmem", "bcastreg",
 # register whatever else is free. Finding 251.
 GPR_MOVABLE = frozenset(("load", "store", "regmove"))
 
+# **Stubs whose frame is not `STACK_OPEN`'s sixteen bytes**, by address.
+# Finding 393.
+STUB_FRAMES = {}
+# `--whole=first` offers every site to it before anything cheaper, which is
+# how `avx2_forms` holds each of its operations to qemu; by default it has
+# what nothing else took. `off` is for the controls that need a site nobody
+# lowers.
+WHOLE_LAST, WHOLE_FIRST, WHOLE_OFF = "last", "first", "off"
+WHOLE_RULE = WHOLE_LAST
+
+
+# `(address, *following) -> candidate or None` for the image `collect` last
+# read, so that `place_stubs` can offer sites whose window it could not place.
+WHOLE_OFFER = None
+# How many sites one such window holds at most.
+WHOLE_RUN = 12
+# How often the placement is done over with more of them. Each time places
+# what was offered, so the second seldom has any.
+WHOLE_ROUNDS = 3
+
+
+def whole_takes(instructions, position, blocked):
+	"""Whether the instruction at `position` is one `whole` can lower."""
+	address, encoding, mnemonic = instructions[position][:3]
+	return inplace.decode_vex(encoding) is not None \
+		and whole.supported(mnemonic, encoding) \
+		and not PARTLY_ZEROED.get(address)
+
+
+def whole_candidate(instructions, plain, index, ranges, tls, blocked, scope,
+                    more=0):
+	"""A site for `whole.lower`, or None.
+
+	The last resort of `--shadow-regs=all`: what no other strategy takes,
+	done on values laid out in memory. It needs the per-thread block and
+	nothing else, so it can only be refused for where the site stands: one
+	of four bytes takes a neighbour along, the next or the one before, and
+	where the neighbour is another such site does both in one frame. `more`
+	asks for that many of the sites after it in the same window.
+	"""
+	address, encoding, mnemonic, operands, _comment = instructions[index]
+	if SHADOW_REGS_RULE != SHADOW_REGS_ALL or tls is None \
+			or WHOLE_RULE == WHOLE_OFF \
+			or not whole_takes(instructions, index, blocked):
+		return None
+
+	def member(position):
+		"""`(address, encoding, mnemonic, passenger)`, the last for one that
+		`whole` has nothing to do with and that rides in its frame."""
+		at, bytes_, name, texts, comment = instructions[position]
+		if whole_takes(instructions, position, blocked):
+			return at, bytes_, name, None
+		return at, bytes_, name, beside((
+			at, bytes_, comment, texts, name,
+			swallowed_scratch(plain, position, at, bytes_, texts, name,
+			                  scope), False))
+
+	def made(start, window, displaced, preceding, positions):
+		members = [member(position) for position in positions]
+		return (start, encoding, operands, mnemonic, window, displaced, None,
+		        preceding, ("whole", tls, members))
+	if more:
+		run = range(index, index + more + 1)
+		last = instructions[run[-1]]
+		window = last[0] + len(last[1]) - address
+		if window < 5 or not inplace.covered_by(ranges, address, window) \
+				or any(instructions[one][0] in blocked for one in run[1:]):
+			return None
+		for one in run[1:]:
+			rider = member(one)[3]
+			if rider is not None and (
+					stack_bound(rider) or rider[0] in CLEARING_WRITERS
+					or moved_instruction(rider, rider[0], rider[0]) is None):
+				return None
+		return made(address, window, [], [], run)
+	if len(encoding) >= 5:
+		return made(address, len(encoding), [], [], [index]) \
+			if inplace.covered_by(ranges, address, len(encoding)) else None
+	fallback = None
+	for other, entered in ((index + 1, index + 1), (index - 1, index)):
+		if not 0 <= other < len(instructions) \
+				or instructions[entered][0] in blocked:
+			continue
+		at, bytes_, name, texts, comment = instructions[other]
+		start = min(at, address)
+		window = len(bytes_) + len(encoding)
+		if window < 5 or max(at, address) != start + len(
+				instructions[min(other, index)][1]) \
+				or (name.startswith(CONTROL_PREFIXES)
+				    and not (other > index and swallowable_transfer(
+					    bytes_, name, texts, comment, at))) \
+				or at in CLEARING_WRITERS \
+				or not inplace.covered_by(ranges, start, window):
+			continue
+		neighbour = beside((
+			at, bytes_, comment, texts, name,
+			swallowed_scratch(plain, other, at, bytes_, texts, name, scope),
+			False))
+		if moved_instruction(neighbour, at, at) is not None:
+			return made(start, window, [neighbour] if other > index else [],
+			            [] if other > index else [neighbour], [index])
+		if fallback is None and whole_takes(instructions, other, blocked):
+			fallback = made(start, window, [], [], sorted((index, other)))
+	return fallback
+
+
+def lower_whole(strategy, at, pool):
+	_kind, (index_va, base, *_rest), members = strategy
+
+	def fused(operation, where):
+		offset, _length = fma_helpers()[1][(0, operation)]
+		return b"\xe8" + struct.pack(
+			"<i", pool + helper_base() + offset - (where + 5))
+	return whole.lower(
+		[(lambda where, rider=rider: moved_instruction(rider, where))
+		 if rider is not None else
+		 (inplace.decode_vex(encoding), encoding, mnemonic, address,
+		  address not in FLAGS_DEAD,
+		  [shadow_index(register) - TLS_SLOTS
+		   for register in ZEROED_UPPER.get(address, ())])
+		 for address, encoding, mnemonic, rider in members], at,
+		lambda block, index, where: encode_tls_base(block, index, index_va,
+		                                            where),
+		lambda n: base + shadow_index(f"%ymm{n}") * SLOT,
+		fused if FMA_EXACT else None)
+
+
 # **Shapes wanting TWO vector registers**, which decides how many a
 # non-volatile borrow has to find. `lanereg` and `lanereg3` move both
 # sources' upper halves into registers before operating; `perm2` and
 # `permil` do the same. Finding 255.
-TWO_HELPERS = frozenset(("lanereg", "lanereg3", "perm2", "permil", "blendv",
+TWO_HELPERS = frozenset(("permquad", "lanereg", "lanereg3", "perm2", "permil", "blendv",
                          "immreg3", "maskgpr"))
 
 SLOT_LANE_FORMS = ("vextractf128", "vextracti128",
                    "vinsertf128", "vinserti128",
                    "vperm2f128", "vperm2i128",
-                   "vbroadcastss", "vbroadcastsd", "vpbroadcastd",
-                   "vpermq", "vpermpd", "vpermilps")
+                   "vpermq", "vpermpd", "vpermilps", "vpermilpd") \
+	+ tuple(BROADCASTS)
 
 
 def lower_ymm_run(strategy, at, pool):
@@ -6049,6 +6313,14 @@ def region_demand(instructions, first, last):
 	return peak, frozenset(live)
 
 
+def self_shuffle(fields):
+	"""`vpermilps $imm,%ymmS,%ymmD` and its double, as `immreg`, or None."""
+	if len(fields) == 3 and fields[0].startswith("$") \
+			and fields[1].startswith("%ymm"):
+		return ("immreg", canonical_ymm(fields[2]), canonical_ymm(fields[1]))
+	return None
+
+
 def span_operand_shape(vex, tail, operands, tracked, mnemonic=None):
 	"""`("load"|"store"|"lane", register)` if this member is one this can
 	emit, else None.
@@ -6117,7 +6389,9 @@ def span_operand_shape(vex, tail, operands, tracked, mnemonic=None):
 					and fields[2].startswith("%ymm")):
 				return ("permil", canonical_ymm(fields[2]),
 				        canonical_ymm(fields[1]), canonical_ymm(fields[0]))
-			return None
+			return self_shuffle(fields)
+		if mnemonic == "vpermilpd":
+			return self_shuffle(fields)
 		if mnemonic in ("vpermq", "vpermpd"):
 			# **A cross-lane 64-bit permute whose source is MEMORY**, which
 			# is what makes it easy rather than hard: every quadword of the
@@ -6131,8 +6405,15 @@ def span_operand_shape(vex, tail, operands, tracked, mnemonic=None):
 					and "(" in fields[1]
 					and fields[2].startswith("%ymm")):
 				return ("permmem", canonical_ymm(fields[2]))
+			# **And from a register**, its two halves being the xmm and its
+			# slot: each output half is a `shufpd` of the halves its two
+			# quadwords come from. Finding 394.
+			if (len(fields) == 3 and fields[0].startswith("$")
+					and fields[1].startswith("%ymm")):
+				return ("permquad", canonical_ymm(fields[2]),
+				        canonical_ymm(fields[1]))
 			return None
-		if mnemonic in ("vbroadcastss", "vbroadcastsd", "vpbroadcastd"):
+		if mnemonic in BROADCASTS:
 			# **A broadcast makes both halves the same 128 bits**, so
 			# under this representation it is the ordinary SSE broadcast
 			# followed by a copy of the result into the slot. `lower.py`
@@ -6437,7 +6718,7 @@ def span_entries(members, instructions, slots, scope, plain):
 			                                      "lanemove", "lanemem",
 			                                      "immreg", "immreg3",
 			                                      "blendv", "lanealias",
-			                                      "shiftreg"):
+			                                      "shiftreg", "permquad"):
 				second = slot_for(slots, shape[2])
 			# `lanereg3` reads TWO slots and writes a third, so the first
 			# source's is resolved here too. `build_stub` has no operand
@@ -6896,7 +7177,19 @@ def lower_ymm_span(entries, base, helper, at, pool, block=None,
 			# `encode_spill`'s argument and the same one. Finding 255.
 			body += encode_spill(register, True, at + len(body), 0, 0,
 			                     where)
-		if mode in ("home", "teb"):
+		if mode == "stack":
+			# Sixteen bytes of the stub's own, which its record describes.
+			# The last of the three, because a fault on the program's
+			# memory between here and the release reaches a handler of the
+			# same function with its frame sixteen bytes out -- what the
+			# README says of a borrowed vector register. Finding 393.
+			body += STACK_OPEN
+			body += encode_gpr_home(block[0], True, 0)
+			body += encode_gpr_home(block[1], True, 8)
+			body += encode_tls_base(block[0], block[1], block[2],
+			                        at + len(body))
+			body += encode_gpr_home(block[1], False, 8)
+		elif mode in ("home", "teb"):
 			# The block's own save comes back at the very END of the stub,
 			# because unlike the index it has to hold the pointer for
 			# every member. See the restore below the member loop.
@@ -7023,7 +7316,8 @@ def lower_ymm_span(entries, base, helper, at, pool, block=None,
 		# emitter. Finding 300.
 		fma_span = (mnemonic in FMA_SPAN_FORMS
 		            and shape[0] in FMA_SPAN_SHAPES)
-		if mnemonic in NO_LEGACY_FORM and not fma_span and (
+		if mnemonic in NO_LEGACY_FORM and not fma_span \
+				and (mnemonic, shape[0]) not in EMITTED_AS and (
 				shape[0] not in SLOT_SHAPES
 				or shape[0] in NARROWED_SLOT_SHAPES
 				or mnemonic in FMA_FORMS):
@@ -7237,6 +7531,38 @@ def lower_ymm_span(entries, base, helper, at, pool, block=None,
 			else:
 				return refuse("regmove has neither helper nor mover")
 			continue
+		if what == "permquad":
+			# The upper result in one helper and the lower in the other,
+			# both before either is put down: the destination may be the
+			# source, whose halves every quadword still comes from.
+			if second is None:
+				return refuse("permquad source is in no slot")
+			if second_helper is None:
+				return refuse("permquad wants a second helper")
+			immediate = perm2_immediate(operands)
+			if immediate is None:
+				return refuse("permute immediate is not a constant")
+			low_src = scratch_finder.xmm_numbers(shape[2])[0]
+			low_dst = scratch_finder.xmm_numbers(shape[1])[0]
+			for target, bits in ((helper, 4), (second_helper, 0)):
+				one = immediate >> bits & 3
+				two = immediate >> bits + 2 & 3
+				body += encode_movaps(target, low_src) if one < 2 else \
+					span_slot_move(target, False, base, second, block,
+					               at + len(body))
+				if two < 2:
+					body += encode_rr(0x66, b"\x0f\xc6", target, low_src,
+					                  one & 1 | (two & 1) << 1)
+				else:
+					piece = span_slot_op(0x66, b"\x0f\xc6", target, base,
+					                     second, block)
+					if piece is None:
+						return refuse("permquad cannot reach its slot")
+					body += piece + bytes((one & 1 | (two & 1) << 1,))
+			body += span_slot_move(helper, True, base, slot, block,
+			                       at + len(body))
+			body += encode_movaps(low_dst, second_helper)
+			continue
 		if what == "permmem":
 			# Four 64-bit loads: `movsd` fills the low quadword and zeroes
 			# the high one, `movhpd` then fills the high one. Uniform for
@@ -7380,26 +7706,42 @@ def lower_ymm_span(entries, base, helper, at, pool, block=None,
 			low_dst = scratch_finder.xmm_numbers(destination)[0]
 			low_s2 = scratch_finder.xmm_numbers(source2)[0]
 			low_s1 = scratch_finder.xmm_numbers(source1)[0]
-			immediate = tail[2:]
+			immediate, upper = tail[2:], upper_immediate(mnemonic, tail[2:])
+			opcode = tail[:1]
+			if mnemonic == "vpblendd":
+				# `pblendw`, each dword being two of its words.
+				opcode = b"\x0e"
+				immediate, upper = (
+					bytes((sum(3 << 2 * i for i in range(4)
+					           if tail[2] >> shift + i & 1),))
+					for shift in (0, 4))
 
 			def shuffle(reg, rm, selector=immediate):
 				return inplace.sse_encoding(
 					dict(vex, L=0, R=reg >> 3, X=0, B=rm >> 3),
-					tail[:1] + bytes([0xC0 | ((reg & 7) << 3)
-					                  | (rm & 7)]) + selector)
+					opcode + bytes([0xC0 | ((reg & 7) << 3)
+					                | (rm & 7)]) + selector)
 
-			body += encode_movaps(low_dst, low_s1)
-			low = shuffle(low_dst, low_s2)
+			# **Formed in the helper where the destination is also the
+			# second source**, which `movaps S1,D` would overwrite before
+			# the operation read it: `vshufps $imm,%ymm0,%ymm1,%ymm0` gave
+			# S1 shuffled with itself. None of Starfield's has that shape.
+			# Finding 393.
+			work = helper if low_dst == low_s2 and low_dst != low_s1 \
+				else low_dst
+			body += encode_movaps(work, low_s1)
+			low = shuffle(work, low_s2)
 			if low is None:
 				return refuse("immreg3 low operation has no SSE form")
 			body += low
+			if work != low_dst:
+				body += encode_movaps(low_dst, work)
 			# The upper half, between the three slots.
 			body += span_slot_move(helper, False, base, third, block,
 			                       at + len(body))
 			body += span_slot_move(second_helper, False, base, second,
 			                       block, at + len(body))
-			high = shuffle(helper, second_helper,
-			               upper_immediate(mnemonic, immediate))
+			high = shuffle(helper, second_helper, upper)
 			if high is None:
 				return refuse("immreg3 high operation has no SSE form")
 			body += high
@@ -7436,6 +7778,22 @@ def lower_ymm_span(entries, base, helper, at, pool, block=None,
 					tail[:1] + bytes([0xC0 | ((field & 7) << 3)
 					                  | (rm & 7)]) + selector)
 
+			if (mnemonic, what) in EMITTED_AS:
+				# `shufps`/`shufpd` of a register with itself. `vpermilpd`
+				# gives the upper lane bits 3:2 of its immediate.
+				prefix = 0x66 if mnemonic == "vpermilpd" else None
+				selector = immediate[0]
+				if low_dst != low_src:
+					body += encode_movaps(low_dst, low_src)
+				body += encode_rr(prefix, b"\x0f\xc6", low_dst, low_dst,
+				                  selector & 3 if prefix else selector)
+				body += span_slot_move(helper, False, base, second, block,
+				                       at + len(body))
+				body += encode_rr(prefix, b"\x0f\xc6", helper, helper,
+				                  selector >> 2 & 3 if prefix else selector)
+				body += span_slot_move(helper, True, base, slot, block,
+				                       at + len(body))
+				continue
 			extension = ((tail[1] >> 3) & 7) if shift else None
 			if shift and low_dst != low_src:
 				body += encode_movaps(low_dst, low_src)
@@ -7480,7 +7838,11 @@ def lower_ymm_span(entries, base, helper, at, pool, block=None,
 			if second_helper is None:
 				return refuse("blendv wants a second helper")
 			kind = mnemonic[-2:]
-			blend = b"\x0f\x38\x14" if kind == "ps" else b"\x0f\x38\x15"
+			# `vpblendvb` is the third, and its name ends in neither: it
+			# was lowered as `blendvpd`, whole quadwords by the sign of
+			# each. Finding 393.
+			blend = {"ps": b"\x0f\x38\x14", "pd": b"\x0f\x38\x15",
+			         "vb": b"\x0f\x38\x10"}[kind]
 			low_dst = scratch_finder.xmm_numbers(shape[1])[0]
 			low_s2 = scratch_finder.xmm_numbers(shape[2])[0]
 			low_s1 = scratch_finder.xmm_numbers(shape[3])[0]
@@ -8511,6 +8873,9 @@ def lower_ymm_span(entries, base, helper, at, pool, block=None,
 		# pointer by the time control reaches it.
 		keep = encode_gpr_home if block[3] == "home" else encode_gpr_teb
 		body += keep(block[0], False, block[4])
+	if block is not None and len(block) > 3 and block[3] == "stack":
+		body += encode_gpr_home(block[0], False, 0)
+		body += STACK_CLOSE
 	return bytes(body)
 
 
@@ -8685,7 +9050,7 @@ def region_members(instructions, first, last, reasons=None):
 				                   and shadow_index(register) is not None
 				                   else len(slots))
 			defined.add(register)
-		elif what in ("regmove", "lanemove", "shiftreg"):
+		elif what in ("regmove", "lanemove", "shiftreg", "permquad"):
 			# Reads the source's upper half and defines the destination's.
 			if shape[2] not in defined:
 				return refuse(f"{what} source from outside the region")
@@ -9145,7 +9510,7 @@ REPAIR_SUBSTITUTED = 0
 
 # Compares write flags and name their last operand like a destination.
 NOT_A_WRITE = ("vcomiss", "vcomisd", "vucomiss", "vucomisd", "vptest",
-               "vtestps", "vtestpd")
+               "vtestps", "vtestpd", "vpcmpistri", "vpcmpestri")
 
 
 def zeroed_uppers(instructions, blocked, sources):
@@ -9543,7 +9908,8 @@ def unit_candidate(instructions, plain, index, blocked, home,
 	# place. Finding 300.
 	fma_span = (mnemonic in FMA_SPAN_FORMS
 	            and shape[0] in FMA_SPAN_SHAPES)
-	if mnemonic in NO_LEGACY_FORM and not fma_span and (
+	if mnemonic in NO_LEGACY_FORM and not fma_span \
+			and (mnemonic, shape[0]) not in EMITTED_AS and (
 			shape[0] not in SLOT_SHAPES
 			or shape[0] in NARROWED_SLOT_SHAPES
 			or mnemonic in FMA_FORMS):
@@ -9823,10 +10189,13 @@ def unit_candidate(instructions, plain, index, blocked, home,
 		# believing the answer. Finding 280.
 		if lent is None or (TEB_SCRATCH is not None
 		                    and CODE_SABOTAGE in FORCE_TEB):
-			if TEB_SCRATCH is None:
+			if TEB_SCRATCH is not None:
+				block = (spare[0], spare[1], tls[0], "teb",
+				         teb_scratch_offset())
+			elif window_leaves_stack(home, window_start, window):
+				block = (spare[0], spare[1], tls[0], "stack", 0)
+			else:
 				return refuse("no dead GPR and no home space to save one")
-			block = (spare[0], spare[1], tls[0], "teb",
-			         teb_scratch_offset())
 		else:
 			block = (spare[0], spare[1], tls[0], "home", lent)
 			home_used = 16
@@ -11569,6 +11938,7 @@ def build_stub(start, encoding, operands, mnemonic, window, displaced,
 	"""
 	global BUILDING_CALLS
 	STUB_CLOSES.pop(stub_address, None)
+	STUB_FRAMES.pop(stub_address, None)
 	outer, BUILDING_CALLS = BUILDING_CALLS, []
 	try:
 		out = build_one(start, encoding, operands, mnemonic, window,
@@ -11608,6 +11978,25 @@ def build_one(start, encoding, operands, mnemonic, window, displaced,
 	# move `rsp` at all. None means no borrow can be written here, and it
 	# only matters where the strategy wants one.
 	base = window_borrow(home, start, window) if home is not None else 0
+	if kind == "whole":
+		body = bytearray()
+		for entry in preceding:
+			fixed = emit_swallowed(entry, body, stub_address, pool,
+			                       spill_base, reasons, None)
+			if fixed is None:
+				return None, 0
+			body += fixed
+		opened = len(body) + whole.OPEN_LENGTH
+		lowered = lower_whole(strategy, stub_address + len(body), pool)
+		if lowered is None:
+			if reasons is not None:
+				reasons["the whole value would not lower"] += 1
+			return None, 0
+		body += lowered
+		STUB_CLOSES[stub_address] = len(body)
+		STUB_FRAMES[stub_address] = whole.FRAME
+		return close_stub(body, displaced, stub_address, pool, spill_base,
+		                  reasons, start, window, None), opened
 	if kind == "run":
 		# A run of 256-bit copies and whatever lies between them, all in one
 		# stub. It carries its own instruction list rather than using
@@ -11972,6 +12361,10 @@ def build_one(start, encoding, operands, mnemonic, window, displaced,
 		# from somewhere the save never wrote.
 		entries, helper, span_block, span_base, second_helper = \
 			strategy[1]
+		on_stack = span_block is not None and len(span_block) > 3 \
+			and span_block[3] == "stack"
+		if on_stack:
+			prologue = len(body) + len(STACK_OPEN)
 		if span_block is not None:
 			# **The block carries its own base**, worked out when the span
 			# was collected, and `base` -- the frame displacement
@@ -11987,6 +12380,8 @@ def build_one(start, encoding, operands, mnemonic, window, displaced,
 				return None, 0
 			body += lowered
 			lowered = b""
+			if on_stack:
+				closed = len(body)
 		else:
 			# **The frame path is an `else` and not a fall-through.** The
 			# first version left the block branch falling into this call,
@@ -13447,6 +13842,18 @@ def collect(binary, listing, context=None):
 		context if context is not None else analysis_context(binary, listing)
 	SIGN_POOL = any((row[2] or "").startswith("vfnmsub")
 	                for row in instructions)
+	global LOWER_TZCNT
+	told = scalar.MNEMONICS - {"tzcnt"}
+	LOWER_TZCNT = any(row[2] in told and scalar.decode(row[1]) is not None
+	                  for row in instructions)
+	FLAGS_DEAD.clear()
+	integers = [index for index, row in enumerate(instructions)
+	            if is_scalar(row[1], row[2])]
+	if integers:
+		by_address = scratch_finder.address_index(plain)
+		FLAGS_DEAD.update(
+			instructions[index][0] for index in integers
+			if flags_dead_after(instructions, by_address, index))
 	ZEROED_UPPER.clear()
 	PARTLY_ZEROED.clear()
 	CLEARING_WRITERS.clear()
@@ -13552,7 +13959,8 @@ def collect(binary, listing, context=None):
 	UNIT_SLOTS[:] = slots
 	for index, (address, encoding, mnemonic, operands,
 	            _comment) in enumerate(instructions):
-		if not encoding or encoding[0] not in (0xC4, 0xC5):
+		integer = bool(encoding) and is_scalar(encoding, mnemonic)
+		if not integer and (not encoding or encoding[0] not in (0xC4, 0xC5)):
 			continue
 		# **A byte objdump could not decode is not an instruction.** The
 		# test below rejects on LENGTH alone and never checks that the map
@@ -13585,7 +13993,8 @@ def collect(binary, listing, context=None):
 		if address in already:
 			continue
 		COLLECT_SEEN.add(address)
-		vex = inplace.decode_vex(encoding)
+		# None of the integer ones is a vector, and two have no VEX prefix.
+		vex = {"L": 0} if integer else inplace.decode_vex(encoding)
 		if vex is None:
 			continue
 		if vex["L"]:
@@ -13619,6 +14028,12 @@ def collect(binary, listing, context=None):
 		# It is gated on the rule because it is only right under it: with no
 		# permanent slots there is no invariant to protect, and `unit` is
 		# then simply the most expensive way to lower a site. Finding 260.
+		if WHOLE_RULE == WHOLE_FIRST and not integer:
+			found = whole_candidate(instructions, plain, index, ranges,
+			                        tls_slot_offset, blocked, scope)
+			if found is not None:
+				candidates.append(found)
+				continue
 		if SHADOW_REGS_RULE == SHADOW_REGS_ALL and vex["L"]:
 			lone = seat_unit(unit_shortening(
 				instructions, plain, index, blocked, home, ranges, scope,
@@ -14248,7 +14663,8 @@ def collect(binary, listing, context=None):
 			skipped[told] += 1
 			declined[address] = told
 			continue
-		if not inplace.has_direct_sse_form(mnemonic) and not needs_sequence:
+		if not integer and not needs_sequence \
+				and not inplace.has_direct_sse_form(mnemonic):
 			skipped["no direct SSE form"] += 1
 			declined[address] = "no direct SSE form"
 			continue
@@ -14257,7 +14673,8 @@ def collect(binary, listing, context=None):
 		# One operand is `vldmxcsr` and `vstmxcsr` and nothing else here; the
 		# in-place classifier takes those now, so this only matters for one
 		# that could not be patched where it stood. Finding 110.
-		if not needs_sequence and len(registers) not in (1, 2, 3):
+		if not integer and not needs_sequence \
+				and len(registers) not in (1, 2, 3):
 			skipped["operand shape not A/B/C"] += 1
 			declined[address] = "operand shape not A/B/C"
 			continue
@@ -14281,13 +14698,13 @@ def collect(binary, listing, context=None):
 		# cost was a lost site rather than a wrong lowering; Starfield has
 		# none, and the `varshift` fixture carries the case so the empty cell
 		# is asserted rather than assumed.
-		aliased = (not needs_sequence
+		aliased = (not needs_sequence and not integer
 		           and len(registers) == 3
 		           and registers[-1] != registers[-2]
 		           and registers[0] == registers[-1])
 		# **And a memory operand legacy SSE needs aligned**, which is loaded
 		# with `movups` into a scratch first. Finding 341.
-		shape = inplace.decode_vex(encoding)
+		shape = None if integer else inplace.decode_vex(encoding)
 		unaligned = (shape is not None and inplace.ALIGN_GUARD
 		             and inplace.needs_alignment(
 		                 shape, encoding[shape["length"]:])
@@ -14426,6 +14843,7 @@ def collect(binary, listing, context=None):
 					             nxt_operands, nxt_mnemonic,
 					             taken if borrow is None else borrow,
 					             borrow is not None)
+					passenger = beside(passenger)
 					# **Ask whether the passenger lowers before committing
 					# to it.** This appended unconditionally -- even where
 					# `swallowed_scratch` AND `swallowed_borrow` both
@@ -14522,6 +14940,7 @@ def collect(binary, listing, context=None):
 					             previous[3], previous[2],
 					             taken if borrow is None else borrow,
 					             borrow is not None)
+					passenger = beside(passenger)
 					# Same question backwards, and here a `no` must LEAVE
 					# `reason` set: this is the fallback, so a passenger
 					# that will not move means the site is declined with a
@@ -14682,12 +15101,46 @@ def collect(binary, listing, context=None):
 			                 if id(candidate) not in withdrawn]
 			for at in ALTERNATES_WITHDRAWN:
 				ALTERNATES.pop(at, None)
+	# **What every strategy declined, done whole.** After the loop rather
+	# than in it, so that it takes a site from none of them. Finding 393.
+	by_address = scratch_finder.address_index(plain)
+
+	def offer(address, *more, until=None):
+		"""One site, or it and `more` after it, or all up to `until`."""
+		index, count = by_address[address], len(more)
+		if until is not None:
+			count = bisect.bisect_left(plain, (until,)) - index - 1
+			if not 0 < count <= WHOLE_RUN:
+				return None
+		found = None if in_island(islands, address) else \
+			whole_candidate(instructions, plain, index, ranges,
+			                tls_slot_offset, blocked, scope, count)
+		for one, *_rest in found[8][2] if found else ():
+			if flags_dead_after(instructions, by_address, by_address[one]):
+				FLAGS_DEAD.add(one)
+		return found
+	global WHOLE_OFFER
+	WHOLE_OFFER = offer
+	rescued = []
+	for address, reason in declined.items():
+		found = offer(address)
+		if found is not None:
+			rescued.append(address)
+			skipped[reason] -= 1
+			candidates.append(found)
+	for address in rescued:
+		del declined[address]
+	if rescued:
+		candidates.sort(key=lambda candidate: candidate[0])
+		skipped += Counter()			# drop the zeroes
+		print(f"collect: {len(rescued):,} site(s) no strategy takes are done "
+		      f"on values laid out in memory", file=sys.stderr)
 	return patches, candidates, stats, skipped, declined, home
 
 
 EXCEPTION_DIRECTORY = 3			# index into the data directory
 UNW_FLAG_CHAININFO = 4
-UWOP_ALLOC_SMALL = 2
+UWOP_ALLOC_LARGE, UWOP_ALLOC_SMALL = 1, 2
 PDATA_NAME = b".avxpdat"
 XDATA_NAME = b".avxxdat"
 # INITIALIZED_DATA | READ.
@@ -14918,7 +15371,7 @@ def eh_segments(data, stubs, existing, at_rva):
 
 
 def stub_unwind(extents, prologues, image_base, existing, xdata_rva,
-                helpers=()):
+                helpers=(), frames=()):
 	"""Unwind data for every stub. Returns (xdata bytes, pdata bytes).
 
 	**A stub is a piece of the function it was cut out of, not a function.**
@@ -14949,12 +15402,14 @@ def stub_unwind(extents, prologues, image_base, existing, xdata_rva,
 	"""
 	starts = [begin for begin, _e, _u in existing]
 	blocks, xdata, pdata = {}, bytearray(), []
-	for (stub_rva, stub_end, site_rva), prologue in zip(extents, prologues):
+	frames = list(frames) or [SLOT] * len(prologues)
+	for (stub_rva, stub_end, site_rva), prologue, frame in zip(
+			extents, prologues, frames):
 		position = bisect.bisect_right(starts, site_rva) - 1
 		primary = None
 		if position >= 0 and site_rva < existing[position][1]:
 			primary = existing[position]
-		key = (primary, prologue)
+		key = (primary, prologue, frame)
 		offset = blocks.get(key)
 		if offset is None:
 			offset = len(xdata)
@@ -14965,8 +15420,15 @@ def stub_unwind(extents, prologues, image_base, existing, xdata_rva,
 				# bytes is info 1. The offset is the END of the instruction
 				# that did it, which is what makes the allocation apply only
 				# to the part of the stub that is past it.
-				codes += struct.pack("<BB", prologue,
-				                     UWOP_ALLOC_SMALL | (1 << 4))
+				#
+				# A frame past 128 bytes is UWOP_ALLOC_LARGE, its size in
+				# eights in the slot after.
+				if frame <= 128:
+					codes += struct.pack("<BB", prologue, UWOP_ALLOC_SMALL
+					                     | (frame - 8) // 8 << 4)
+				else:
+					codes += struct.pack("<BBH", prologue,
+					                     UWOP_ALLOC_LARGE, frame // 8)
 			count = len(codes) // 2
 			flags = UNW_FLAG_CHAININFO if primary is not None else 0
 			xdata += struct.pack("<BBBB", 1 | (flags << 3), prologue, count, 0)
@@ -18103,6 +18565,7 @@ def main(argv):
 	# be built and compared. See Finding 46.
 	global SPILL, RSP_RULE, SHADOW_RULE, REGION_RULE, ESCAPE_RULE
 	global REGION_PLACE, FALLBACK_RULE, SHADOW_REGS_RULE, TEB_SCRATCH
+	global WHOLE_RULE
 	global INDEX_CONST, WRITER_CLEARS, HAMMOCK_RULE, SWITCH_GUARD
 	global LEAF_ENTRIES, STALE_REPAIR, FMA_EXACT, TLS_SYNTH
 	argv = list(argv)
@@ -18142,6 +18605,16 @@ def main(argv):
 				      f"not {want!r}", file=sys.stderr)
 				return 2
 			SHADOW_REGS_RULE = want
+			del argv[i]
+			break
+	for i, item in enumerate(argv):
+		if item.startswith("--whole="):
+			want = item.split("=", 1)[1]
+			if want not in (WHOLE_LAST, WHOLE_FIRST, WHOLE_OFF):
+				print(f"detour.py: --whole wants last, first or off, "
+				      f"not {want!r}", file=sys.stderr)
+				return 2
+			WHOLE_RULE = want
 			del argv[i]
 			break
 	for i, item in enumerate(argv):
@@ -19101,7 +19574,7 @@ def frontier_census(original, patched, listing):
 	            if image[raddr + (row[0] - vaddr):
 	                     raddr + (row[0] - vaddr) + len(row[1])] == row[1]}
 	inside_dropped = set()
-	for site, window, _s, _z, _p in place_stubs(
+	for site, window, _s, _z, _p in place_once(
 			[item for item in candidates if item[0] in dropped],
 			stub_base_of(open(original, "rb").read()), 0, Counter(),
 			home=home, tls=tls_pair_of(tls_for(original)))[0]:
@@ -19994,6 +20467,8 @@ def gap_source(instructions, data, vaddr, raddr, patched):
 				return None
 			if vex_encoded(encoding) and at not in patched:
 				return None
+			if is_scalar(encoding, mnemonic):
+				return None
 			at += len(encoding)
 			i += 1
 		if at != start or any(low < start and home < high
@@ -20050,6 +20525,77 @@ def reaim_in_stubs(start, stub_address, outer, instub, spans, built, blob,
 
 def place_stubs(candidates, stub_base, spill_base=0, reasons=None,
                 detail=None, home=None, tls=None):
+	"""`place_once`, and again with what it lost offered to `whole`.
+
+	A window can be refused when its stub is built, or lost to one placed
+	before it, and take sites with it that no other window holds. Those are
+	known only now. Finding 393.
+	"""
+	first = Counter(), {}
+	out = place_once(candidates, stub_base, spill_base, first[0], first[1],
+	                 home, tls)
+	for _round in range(WHOLE_ROUNDS if WHOLE_OFFER is not None else 0):
+		offers = whole_offers(out[0])
+		if not offers:
+			break
+		spans = [(found[0], found[0] + found[4]) for found in offers]
+		candidates = [candidate for candidate in candidates
+		              if candidate[0] not in out[4]
+		              and not inside_spans(spans, candidate[0])] + offers
+		first = Counter(), {}
+		out = place_once(candidates, stub_base, spill_base, first[0],
+		                 first[1], home, tls)
+	if reasons is not None:
+		reasons.update(first[0])
+	if detail is not None:
+		detail.update(first[1])
+	return out
+
+
+def whole_offers(placed):
+	"""Candidates for `whole` at the sites no placed window covers."""
+	spans = sorted((site, site + window)
+	               for site, window, _at, _size, _prologue in placed)
+	offers, taken = [], 0
+	lost = [address for address in sorted(COLLECT_SEEN)
+	        if not inside_spans(spans, address)]
+	for at, address in enumerate(lost):
+		if address < taken:
+			continue
+		# **As many as stand together**, since two short ones side by side
+		# leave each other no neighbour to take along.
+		for count in range(min(WHOLE_RUN, len(lost) - at), 0, -1):
+			if lost[at + count - 1] - address > 15 * count:
+				continue
+			found = WHOLE_OFFER(address, *lost[at + 1:at + count])
+			if found is not None and found[0] >= taken \
+					and (count == 1 or found[8][2][-1][0]
+					     == lost[at + count - 1]) \
+					and not inside_spans(spans, found[0]) \
+					and not inside_spans(spans, found[0] + found[4] - 1):
+				offers.append(found)
+				taken = found[0] + found[4]
+				break
+		else:
+			# **Between two windows, with no neighbour left.** The one
+			# that ends here or the one that starts after is done whole
+			# with it, where it holds nothing `whole` cannot do.
+			near = bisect.bisect_right(spans, (address, 0))
+			for low, high in spans[max(near - 1, 0):near + 1]:
+				start = min(low, address)
+				if start < taken or not (high == address or low > address):
+					continue
+				found = WHOLE_OFFER(start, until=high if low > address
+				                    else address + 1)
+				if found is not None:
+					offers.append(found)
+					taken = found[0] + found[4]
+					break
+	return offers
+
+
+def place_once(candidates, stub_base, spill_base=0, reasons=None,
+               detail=None, home=None, tls=None):
 	"""Choose and build the stubs. (placed, blob, swallowed, overlap, refused)
 
 	**One selection rule, executed once and used by both apply and verify.**
@@ -20341,6 +20887,9 @@ def place_stubs(candidates, stub_base, spill_base=0, reasons=None,
 			# Each entry's second field is its address.
 			for entry in strategy[1][0][1:]:
 				swallowed.add(entry[1])
+		if strategy is not None and strategy[0] == "whole":
+			for entry in strategy[2][1:]:
+				swallowed.add(entry[0])
 		if strategy is not None and strategy[0] == "splatop":
 			# The insert keeps the window's first byte; the operation and
 			# the store both lose theirs. Each half of the strategy is
@@ -20750,7 +21299,7 @@ def apply_all(binary, listing, output):
 	# names its unwind block by address, so that address has to exist first.
 	# Both sizes are known before either is placed -- the blocks hold only
 	# the primary's own entry, which is a `.text` address.
-	extents, prologues, held = [], [], []
+	extents, prologues, frames, held = [], [], [], []
 	ordered = sorted(placed, key=lambda item: item[2])
 	for site, window, stub_address, length, prologue in ordered:
 		# A window across a chained record is described as its site's.
@@ -20793,6 +21342,7 @@ def apply_all(binary, listing, output):
 		for piece_begin, piece_end, piece_prologue in pieces:
 			extents.append((piece_begin, piece_end, described))
 			prologues.append(piece_prologue)
+			frames.append(STUB_FRAMES.get(stub_address, SLOT))
 			held.append((piece_begin, piece_end, described, stub_address))
 	xdata_rva = next_section_rva(image)
 	# **The C++ EH state of every stub, ahead of the chains that name it.**
@@ -20811,7 +21361,7 @@ def apply_all(binary, listing, output):
 	            stub_base - image_base + offset + length)
 	           for offset, length in fma_helper_extents()]
 	xdata, pdata = stub_unwind(extents, prologues, image_base, existing,
-	                           xdata_rva + len(segments), helpers)
+	                           xdata_rva + len(segments), helpers, frames)
 	xdata = segments + xdata
 	image, got = add_section(image, XDATA_NAME, xdata, UNWIND_FLAGS)
 	assert got == xdata_rva, "unwind section moved"
@@ -21120,12 +21670,30 @@ def stub_gpr_problems(text, placed, home, base, size,
 		hi = bisect.bisect_left(starts, stub_at + stub_size)
 		written = set()
 		saved, restored = defaultdict(set), defaultdict(set)
+		# Whose value each register holds: an `xchg` changes two over, and
+		# what is written meanwhile belongs to whoever gets it back.
+		owner = {number: number for number in range(16)}
 		for _at, body in rows[lo:hi]:
 			mnemonic, _sp, operands = body.partition(" ")
 			operands = operands.split("#")[0].strip()
 			if not operands or mnemonic.startswith("j"):
 				continue
 			fields = inplace.split_operands(operands)
+			if mnemonic in FLAGS_ONLY:
+				continue
+			# **The integer lowerings keep a register by pushing it, or by
+			# changing two over and changing them back.** Finding 392.
+			if mnemonic in ("push", "pop") and operands.startswith("%"):
+				number = GPR_ALIASES.get(operands[1:])
+				if number is not None:
+					(saved if mnemonic == "push"
+					 else restored)[number].add("the stack")
+				continue
+			if mnemonic == "xchg" and "(" not in operands:
+				one, two = (GPR_ALIASES.get(f[1:]) for f in fields)
+				if one is not None and two is not None:
+					owner[one], owner[two] = owner[two], owner[one]
+				continue
 			if len(fields) < 2:
 				continue
 			source, target = fields[0], fields[-1]
@@ -21147,7 +21715,7 @@ def stub_gpr_problems(text, placed, home, base, size,
 					if held is not None and mnemonic.startswith("mov"):
 						saved[held].add(target)
 					continue
-				written.add(number)
+				written.add(owner[number])
 				# A restore reads from somewhere that is not another GPR:
 				# memory, or the xmm a stash put it in.
 				if mnemonic.startswith("mov") and (
@@ -21169,6 +21737,7 @@ def stub_gpr_problems(text, placed, home, base, size,
 		# almost every stub. That took the first control to 20,502 of
 		# 33,215, and the reading of one stub to explain.
 		preserved = {n for n in saved if saved[n] & restored[n]}
+		written |= {n for n, whose in owner.items() if whose != n}
 		# What the ORIGINAL window wrote, which the stub re-emits -- and
 		# the gap after it where the stub runs that too, which writes
 		# what the program wrote there. Finding 373.
@@ -21183,6 +21752,9 @@ def stub_gpr_problems(text, placed, home, base, size,
 				number = GPR_ALIASES.get(target[1:])
 				if number is not None:
 					theirs.add(number)
+			if mnemonic == "mulx":		# the one with two destinations
+				theirs.add(GPR_ALIASES.get(
+					inplace.split_operands(operands)[-2][1:]))
 		dead = set(window_gpr_free(home, site, window))
 		loose = written - preserved - dead - theirs
 		if loose:
@@ -21465,7 +22037,9 @@ def verify(original, patched, listing=None):
 	else:
 		problems += isa_guard.check(original, patched, listing)
 
-	before_bounds, before_vex, before_bad = inplace.disassemble(original)
+	integers_before, integers_after = Counter(), Counter()
+	before_bounds, before_vex, before_bad = inplace.disassemble(
+		original, integers=integers_before)
 	# **A record begin a window covers is not a boundary any more**, and
 	# `resync` must not restart there: it would decode the window's jump
 	# displacement as an instruction and swallow what follows -- reported
@@ -21477,8 +22051,8 @@ def verify(original, patched, listing=None):
 	if buried:
 		print(f"verify: {len(buried):,} .pdata start(s) lie inside a placed "
 		      f"window's jump, and the patched image is decoded past them")
-	after_bounds, after_vex, after_bad = inplace.disassemble(patched,
-	                                                         skip=buried)
+	after_bounds, after_vex, after_bad = inplace.disassemble(
+		patched, skip=buried, integers=integers_after)
 	# An image with no VEX at all is a share of nothing, not a division by
 	# zero: libxess.dll, shipped beside Starfield, has none. Finding 387.
 	removed = len(before_vex) - len(after_vex)
@@ -21486,6 +22060,15 @@ def verify(original, patched, listing=None):
 	         else "nothing to remove")
 	print(f"verify: VEX in .text {len(before_vex):,} -> {len(after_vex):,}"
 	      f"  ({removed:,} removed, {share})")
+	if integers_before:
+		# Counted apart, since two of the family carry no VEX prefix. With
+		# no other of them in the image `tzcnt` is left; see `LOWER_TZCNT`.
+		left = ", ".join(f"{count:,} {name}" for name, count
+		                 in sorted(integers_after.items()))
+		print(f"verify: BMI, LZCNT and MOVBE in .text "
+		      f"{sum(integers_before.values()):,} -> "
+		      f"{sum(integers_after.values()):,}"
+		      f"{f'  (left: {left})' if left else ''}")
 	# **Counted apart from the frontier, and still counted.** These begin
 	# with a VEX prefix byte and decode to nothing, so they are not
 	# surviving instructions and were inflating the number this project
@@ -22059,6 +22642,10 @@ def verify(original, patched, listing=None):
 					offset, op = b[info + 4 + 2 * k], b[info + 5 + 2 * k]
 					if op & 0x0F == UWOP_ALLOC_SMALL:
 						allocation = (offset, ((op >> 4) + 1) * 8)
+					elif op == UWOP_ALLOC_LARGE:
+						allocation = (offset, struct.unpack_from(
+							"<H", b, info + 6 + 2 * k)[0] * 8)
+						break		# the slot after is its size
 		if record is None:
 			continue
 		declared = allocation[1] if allocation is not None \
@@ -22072,6 +22659,8 @@ def verify(original, patched, listing=None):
 		# move sixteen bytes, an FMA helper's frame `FMA_HELPER_FRAME`.
 		if len(encoding) == 5 and encoding[:4] == STACK_OPEN[:4]:
 			actual -= struct.unpack_from("<b", encoding, 4)[0]
+		elif len(encoding) == 8 and encoding[:4] == b"\x48\x8d\xa4\x24":
+			actual -= struct.unpack_from("<i", encoding, 4)[0]
 	if mismatched:
 		print(f"verify: FAILED -- {len(mismatched):,} stub instruction(s) "
 		      f"run with a stack their unwind record does not describe",

@@ -55,6 +55,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import detour
 import pe_image
+import scalar
 # `cpuid` and `xgetbv`, by encoding. Matching bytes AND mnemonic means a
 # disassembler that renames one cannot hide a site, and a byte pattern
 # sitting inside some other instruction cannot invent one.
@@ -270,7 +271,8 @@ def differing(original, patched, raddr, vaddr, instructions):
 		if patched[at:at + len(encoding)] == encoding:
 			continue
 		moved.append((address, encoding, text))
-		if encoding[:1] not in (b"\xc4", b"\xc5"):
+		if encoding[:1] not in (b"\xc4", b"\xc5") \
+				and scalar.decode(encoding) is None:
 			illegal.append((address, encoding, text))
 	return moved, illegal, stray
 

@@ -120,6 +120,7 @@ sys.path.insert(0, str(__import__("pathlib").Path(__file__).parent))
 import lower			# noqa: E402  -- after the sys.path fix above
 import pe_image			# noqa: E402
 import resync			# noqa: E402
+import scalar			# noqa: E402
 
 
 # objdump renders a redundant REX prefix as its own token -- `rex.W jmp *m64`
@@ -784,11 +785,12 @@ def verify(original, patched):
 	return 1 if problems else 0
 
 
-def disassemble(path, skip=frozenset()):
+def disassemble(path, skip=frozenset(), integers=None):
 	"""(instruction start addresses, VEX start addresses) for .text.
 
 	`skip` is passed to `resync`: function starts the image no longer
-	begins an instruction at, on purpose.
+	begins an instruction at, on purpose. `integers`, a Counter, is given
+	how many of each of `scalar.MNEMONICS` there are.
 
 	**A VEX start address is one that DECODES**, and until 2026-09-19 it was
 	any row whose first byte is `c4` or `c5`. A `(bad)` row has three
@@ -839,6 +841,10 @@ def disassemble(path, skip=frozenset()):
 				undecoded.add(address)
 			else:
 				vex.add(address)
+		if integers is not None:
+			mnemonic = parts[2].split(None, 1)[:1]
+			if mnemonic and mnemonic[0] in scalar.MNEMONICS:
+				integers[mnemonic[0]] += 1
 	if done.wait():
 		raise SystemExit(f"objdump failed on {path}: {done.returncode}")
 	return bounds, vex, undecoded

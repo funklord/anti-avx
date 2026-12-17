@@ -58,22 +58,19 @@ import resync				# noqa: E402
 
 AMD64 = 0x8664
 
-# **Instructions a CPU without AVX2 also lacks, that this does not lower.**
-# They are not SSE-era vector code, so the rewriter leaves them; what each
-# does on such a CPU is the reader's to judge, and the front end says so
-# rather than calling the output clean. `-march=haswell` emits all of them.
-# Starfield has 106 `tzcnt` and none of the rest. Finding 382.
+# **Instructions a CPU without AVX2 also lacks, and what a survivor does on
+# one.** `tool/scalar.py` lowers them all but the two ADX ones, which no
+# compiler writes unasked; what is left here is a site the rewriter could
+# not place, and `tzcnt` where the image holds nothing else of the kind.
+# Findings 382 and 392.
 LEFT_ALONE = {
 	"tzcnt": "runs as bsf: the same result unless the source is zero",
 	"lzcnt": "runs as bsr: a DIFFERENT result for every input",
-	"andn": "VEX-encoded BMI1: faults", "bextr": "VEX-encoded BMI1: faults",
-	"blsi": "VEX-encoded BMI1: faults", "blsmsk": "VEX-encoded BMI1: faults",
-	"blsr": "VEX-encoded BMI1: faults", "bzhi": "VEX-encoded BMI2: faults",
-	"pdep": "VEX-encoded BMI2: faults", "pext": "VEX-encoded BMI2: faults",
-	"mulx": "VEX-encoded BMI2: faults", "rorx": "VEX-encoded BMI2: faults",
-	"sarx": "VEX-encoded BMI2: faults", "shlx": "VEX-encoded BMI2: faults",
-	"shrx": "VEX-encoded BMI2: faults", "movbe": "MOVBE: faults",
-	"adcx": "ADX: faults", "adox": "ADX: faults",
+	"movbe": "faults", "adcx": "faults", "adox": "faults",
+	"andn": "faults", "bextr": "faults", "blsi": "faults",
+	"blsmsk": "faults", "blsr": "faults", "bzhi": "faults",
+	"pdep": "faults", "pext": "faults", "mulx": "faults",
+	"rorx": "faults", "sarx": "faults", "shlx": "faults", "shrx": "faults",
 }
 
 
@@ -108,17 +105,20 @@ def run(step, command, log):
 	return True
 
 
-def left_alone(listing):
-	"""{mnemonic: count} for the `LEFT_ALONE` instructions in a listing."""
+def left_alone(image):
+	"""{mnemonic: count} for the `LEFT_ALONE` instructions in an image."""
 	found = {}
-	with open(listing, errors="replace") as lines:
-		for line in lines:
-			parts = line.split("\t")
-			if len(parts) < 3:
-				continue
-			word = parts[2].split(None, 1)
-			if word and word[0] in LEFT_ALONE:
-				found[word[0]] = found.get(word[0], 0) + 1
+	sweep = subprocess.Popen(["objdump", "-d", "-j", ".text", str(image)],
+	                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+	                         text=True, errors="replace")
+	for line in sweep.stdout:
+		parts = line.split("\t")
+		if len(parts) < 3:
+			continue
+		word = parts[2].split(None, 1)
+		if word and word[0] in LEFT_ALONE:
+			found[word[0]] = found.get(word[0], 0) + 1
+	sweep.wait()
 	return found
 
 
@@ -251,7 +251,7 @@ def main(argv):
 			for line in (work / "verify.log").read_text().splitlines():
 				if line.startswith("verify: VEX in .text"):
 					print("anti-avx: " + line[len("verify: "):])
-		for mnemonic, count in sorted(left_alone(listing).items()):
+		for mnemonic, count in sorted(left_alone(output).items()):
 			print(f"anti-avx: left alone: {count} {mnemonic} -- "
 			      f"{LEFT_ALONE[mnemonic]}")
 		print(f"anti-avx: wrote {output}")

@@ -94,6 +94,9 @@ What people do today without it is emulate, or give up.
 **What it proves rather than assumes.** Each lowering is checked
 bit-for-bit, all sixteen registers, against the original instruction
 executed under qemu, since this machine cannot run the original itself.
+`make check-forms` does that for the whole tool: every AVX and AVX2 form, in
+every arrangement of its operands, is rewritten and run, and none may be
+left or differ.
 Small PEs built by the project itself, one per hazard found, must crash
 unmodified and run correctly once rewritten. Programs compiled by gcc and
 clang with `-mavx2`, a relocated DLL among them, are rewritten and must
@@ -106,15 +109,16 @@ twice where the hardware rounds once (421 sites in Starfield). `--fma=exact`
 rounds single-precision FMA once, bit for bit as the hardware does -- 396
 of Starfield's 421, scalar and packed alike -- at the price of a call per
 element; double-precision FMA still rounds twice. Bundled DLLs
-are not rewritten. A Steam executable has to be unpacked with Steamless
+are not rewritten unless each is given to it. A Steam executable has to be unpacked with Steamless
 first, because its DRM section disassembles as code that is not there.
 The tool takes the binary as an argument and reads the PE headers,
 `.pdata` and relocations, so a game update means a fresh unpack and a
 rebuild. A new build can contain shapes of code no earlier one had, and
 each of those is new work for the rewriter. And a stub that needs a
 scratch register can borrow sixteen bytes of stack for a few
-instructions: a memory fault inside that span reaches its handler with
-the frame sixteen bytes off. No call runs there, so a C++ throw is not
+instructions, and the lowering for what SSE cannot express borrows 232: a
+memory fault inside that span reaches a handler in the same function with
+the frame that much off. No call runs there, so a C++ throw is not
 affected. Legacy SSE faults on a 16-byte memory operand that is not
 16-byte aligned, where VEX did not care, so the rewrite loads the
 program's data first wherever it would otherwise name it that way, and
@@ -146,6 +150,10 @@ tool/pe_image.py       the PE headers, read and written in one place, from
                        pe.situ by way of situ's generated/pe.py
 tool/targets.py        branch targets from .reloc, .pdata, .xdata, switch
                        tables and SEH scope tables
+tool/whole.py          what SSE has no form for -- gathers, masked moves,
+                       per-element shifts -- done on values in memory
+tool/scalar.py         BMI1, BMI2, LZCNT and MOVBE, which an AVX2 baseline
+                       also licenses
 tool/outside.py        the code .pdata does not describe
 tool/scratch.py        liveness: find_scratch, and `check` proves its claims
 tool/lowering_cases.py generates the executable cases from the real rules

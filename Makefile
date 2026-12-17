@@ -80,7 +80,8 @@ DEPS       = $(OBJS:.o=.d) $(TEST_OBJS:.o=.d)
 .PHONY: all test check schema schema-write check-image style style-source style-tool style-docs verify check-verify \
         check-f16c \
         check-f16c-exhaustive check-f16c-oracle check-fmaddsub check-permil \
-        check-isa check-mingw check-reach \
+        check-isa check-mingw check-integers check-scalar \
+        check-forms check-reach \
         scan report \
         coverage disassemble patch patch-plan patch-verify detour bench outside \
         placement check-aliasing check-lowering scratch-check check-pe \
@@ -164,6 +165,35 @@ check-aliasing:
 # machine has no AVX, so it can execute the output but never the input.
 check-lowering: $(BUILD_DIR)/lowering_test
 	$(BUILD_DIR)/lowering_test
+
+# The integer instructions an AVX2 baseline brings with it -- BMI1, BMI2,
+# LZCNT, MOVBE -- each in every arrangement of its operands, run under qemu
+# as written and natively as tool/scalar.py lowers it, and compared in every
+# register, flag and byte. Its control lowers them as if the flags were dead
+# and must be caught. Finding 392.
+#
+# NOT part of `check`, for `check-vex`'s reason: it needs qemu-user.
+#
+# Termination: three static binaries, each one pass over a fixed table.
+check-scalar: | $(BUILD_DIR)
+	$(PYTHON) tool/scalar_oracle.py $(BUILD_DIR)
+
+# Every AVX and AVX2 form, through the whole rewriter: none may be left, and
+# each must compute what qemu says the original does. Done as a user's
+# program is and again with every form sent to tool/whole.py. Finding 393.
+#
+# NOT part of `check`: it needs qemu-user, mingw and wine, and takes some
+# minutes of four processors.
+#
+# Termination: see the tool; each program is one pass over its table.
+#
+# The table is cut into programs of 640 forms, nine of them today.
+FORMS_OUT = $(foreach n,0 1 2 3 4 5 6 7 8 9 10 11,$(addprefix \
+            $(BUILD_DIR)/avx2_forms-$(n),.c -pe.s -elf.s .exe -sse.exe -elf))
+
+check-forms: | $(BUILD_DIR)
+	@mkdir -p $(PE_PREFIX)
+	$(WINE_ENV) $(PYTHON) tool/avx2_forms.py $(BUILD_DIR)
 
 # Execute the ORIGINAL VEX instruction and the lowering that replaces it, and
 # compare all sixteen registers. qemu-x86_64 translates rather than
@@ -697,7 +727,8 @@ detour-plan: $(LISTING)
 SPILL_FLAGS ?=
 
 $(DETOURED): $(TARGET) $(LISTING) tool/detour.py tool/patch.py \
-             tool/pe_image.py tool/generated/pe.py | $(BUILD_DIR)
+             tool/pe_image.py tool/generated/pe.py tool/scalar.py \
+             tool/whole.py | $(BUILD_DIR)
 	$(PYTHON) tool/detour.py $(SPILL_FLAGS) apply $(TARGET) $(LISTING) $@
 
 detour: $(DETOURED)
@@ -1144,7 +1175,8 @@ $(BUILD_DIR)/pe-%.asm: $(BUILD_DIR)/pe-%.exe tool/resync.py
 $(BUILD_DIR)/sse-%.exe: $(BUILD_DIR)/pe-%.exe $(BUILD_DIR)/pe-%.asm \
                            tool/detour.py tool/patch.py tool/outside.py \
                            tool/scratch.py tool/targets.py tool/lower.py \
-                           tool/pe_image.py tool/generated/pe.py
+                           tool/pe_image.py tool/generated/pe.py \
+                           tool/scalar.py tool/whole.py
 	$(PYTHON) tool/detour.py apply $(BUILD_DIR)/pe-$*.exe \
 	          $(BUILD_DIR)/pe-$*.asm $@
 
@@ -1247,11 +1279,11 @@ check-verify: $(PE_FIXED) $(PE_SOURCES) $(PE_LISTINGS)
 # measured the other 39 as untouched by it.
 	@set -e; \
 	ANTI_AVX_SABOTAGE=staleupper $(PYTHON) tool/detour.py \
-		--stale-repair=on apply \
+		--stale-repair=on --whole=off apply \
 		$(BUILD_DIR)/pe-repairdrop.exe $(BUILD_DIR)/pe-repairdrop.asm \
 		$(BUILD_DIR)/bad-staleupper.exe > /dev/null; \
-	if timeout 300 $(PYTHON) tool/detour.py --stale-repair=on verify \
-		$(BUILD_DIR)/pe-repairdrop.exe $(BUILD_DIR)/bad-staleupper.exe \
+	if timeout 300 $(PYTHON) tool/detour.py --stale-repair=on --whole=off \
+		verify $(BUILD_DIR)/pe-repairdrop.exe $(BUILD_DIR)/bad-staleupper.exe \
 		$(BUILD_DIR)/pe-repairdrop.asm \
 		> $(BUILD_DIR)/verify-bad-staleupper.log 2>&1; then \
 		echo "check-verify: the staleupper control PASSED verify, so nothing"; \
@@ -1596,7 +1628,8 @@ check-spill: $(BUILD_DIR)/pe-spill.exe $(BUILD_DIR)/pe-spill.asm \
 	want=`$(PYTHON) tool/pe_build.py names | \
 	      awk '$$1 == "shadowspill" { print $$2 }'`; \
 	for mode in off on; do \
-		$(PYTHON) tool/detour.py --shadow=$$mode --fallback=off apply \
+		$(PYTHON) tool/detour.py --shadow=$$mode --fallback=off \
+			--whole=off apply \
 			$(BUILD_DIR)/pe-shadowspill.exe \
 			$(BUILD_DIR)/pe-shadowspill.asm \
 			$(BUILD_DIR)/sse-shadowspill-$$mode.exe >/dev/null; \
@@ -1622,6 +1655,7 @@ check-spill: $(BUILD_DIR)/pe-spill.exe $(BUILD_DIR)/pe-spill.asm \
 	for name in regionlive regionread; do \
 		for mode in whole live; do \
 			$(PYTHON) tool/detour.py --region=$$mode --fallback=off \
+				--whole=off \
 				apply \
 				$(BUILD_DIR)/pe-$$name.exe $(BUILD_DIR)/pe-$$name.asm \
 				$(BUILD_DIR)/sse-$$name-$$mode.exe >/dev/null; \
@@ -1792,6 +1826,72 @@ $(BUILD_DIR)/fma-once-wide: fixture/mingw/fma.c | $(BUILD_DIR)
 
 $(BUILD_DIR)/fma-twice-wide: fixture/mingw/fma.c | $(BUILD_DIR)
 	$(CC) $(FMA_FLAGS) -DWIDE -DTWO_ROUNDINGS -o $@ $< -lm
+
+# **The integer half of the baseline, through two compilers**, and with
+# `-march=haswell` the vectors they make of it. Two controls: the original
+# must not run, and the same source with LZCNT alone must run and print
+# something else, `lzcnt` being the one an older CPU executes as `bsr`
+# rather than refuse. Needs wine. Finding 392.
+INTEGER_SRC   = fixture/mingw/integers.cpp
+INTEGER_FLAGS = -march=haswell
+INTEGER_OUT   = $(BUILD_DIR)/integers-sse.exe $(BUILD_DIR)/integers-lzcnt.exe \
+                $(BUILD_DIR)/integers-gcc.exe $(BUILD_DIR)/integers-clang.exe \
+                $(BUILD_DIR)/integers-gcc-sse.exe \
+                $(BUILD_DIR)/integers-clang-sse.exe \
+                $(BUILD_DIR)/integers-want.txt $(BUILD_DIR)/integers-got.txt
+
+$(BUILD_DIR)/integers-sse.exe: $(INTEGER_SRC) | $(BUILD_DIR)
+	$(MINGW_CXX) $(MINGW_FLAGS) -msse4.2 -s -o $@ $<
+
+$(BUILD_DIR)/integers-lzcnt.exe: $(INTEGER_SRC) | $(BUILD_DIR)
+	$(MINGW_CXX) $(MINGW_FLAGS) -msse4.2 -mlzcnt -s -o $@ $<
+
+$(BUILD_DIR)/integers-gcc.exe: $(INTEGER_SRC) | $(BUILD_DIR)
+	$(MINGW_CXX) $(MINGW_FLAGS) $(INTEGER_FLAGS) -s -o $@ $<
+
+$(BUILD_DIR)/integers-clang.exe: $(INTEGER_SRC) | $(BUILD_DIR)
+	$(MINGW_CLANG) $(MINGW_FLAGS) $(INTEGER_FLAGS) -s -o $@ $<
+
+$(BUILD_DIR)/integers-%-sse.exe: $(BUILD_DIR)/integers-%.exe anti-avx \
+                                 tool/detour.py tool/patch.py tool/scalar.py \
+                                 tool/whole.py
+	./anti-avx $< $@
+
+check-integers: $(BUILD_DIR)/integers-sse.exe $(BUILD_DIR)/integers-lzcnt.exe \
+                $(BUILD_DIR)/integers-gcc-sse.exe \
+                $(BUILD_DIR)/integers-clang-sse.exe
+	@command -v wine >/dev/null 2>&1 || \
+		{ echo "check-integers: wine is not installed"; exit 1; }
+	@mkdir -p $(PE_PREFIX)
+	$(WINE_CANARY)
+	@set -e; \
+	trap '$(WINE_STOP)' EXIT; \
+	want=$(BUILD_DIR)/integers-want.txt; got=$(BUILD_DIR)/integers-got.txt; \
+	$(WINE_ENV) timeout 120 wine $(BUILD_DIR)/integers-sse.exe \
+		> $$want 2>/dev/null || \
+		{ echo "check-integers: the SSE oracle did not run"; exit 1; }; \
+	if $(WINE_ENV) timeout 120 wine $(BUILD_DIR)/integers-gcc.exe \
+			>/dev/null 2>&1; then \
+		echo "check-integers: the ORIGINAL ran -- this CPU has BMI, so"; \
+		echo "                the test proves nothing here"; exit 1; \
+	fi; \
+	$(WINE_ENV) timeout 120 wine $(BUILD_DIR)/integers-lzcnt.exe \
+		> $$got 2>/dev/null || true; \
+	if cmp -s $$want $$got; then \
+		echo "check-integers: lzcnt read as bsr prints the same, so no"; \
+		echo "                count here reaches the output"; exit 1; \
+	fi; \
+	for one in gcc clang; do \
+		$(WINE_ENV) timeout 120 wine \
+			$(BUILD_DIR)/integers-$$one-sse.exe > $$got 2>/dev/null || \
+			{ echo "check-integers: $$one's rewritten build failed"; \
+			  exit 1; }; \
+		diff $$want $$got || \
+			{ echo "check-integers: $$one's rewritten build disagrees"; \
+			  echo "                with SSE"; exit 1; }; \
+	done; \
+	echo "check-integers: gcc's and clang's Haswell builds print what the SSE"; \
+	echo "                build does once rewritten, and fault before"
 
 # **A DLL with no C runtime, whose rewrite stands a per-thread block up**,
 # built twice: with no TLS directory, so the rewrite adds one, and with an
@@ -2171,6 +2271,11 @@ clean:
 	      $(BUILD_DIR)/bad-tebcall.exe $(BUILD_DIR)/verify-bad-tebcall.log \
 	      $(BUILD_DIR)/sse-runborrow.exe $(BUILD_DIR)/sse-runborrow-tls.exe \
 	      $(BUILD_DIR)/bad-tlspage.exe $(BUILD_DIR)/verify-bad-tlspage.log \
+	      $(INTEGER_OUT) $(BUILD_DIR)/scalar_one.s $(BUILD_DIR)/scalar_one.o \
+	      $(BUILD_DIR)/scalar_one.bin $(BUILD_DIR)/scalar_main.c \
+	      $(BUILD_DIR)/scalar_original.s $(BUILD_DIR)/scalar_original \
+	      $(BUILD_DIR)/scalar_lowered.s $(BUILD_DIR)/scalar_lowered \
+	      $(FORMS_OUT) \
 	      $(SCHEMA_DIR)/pe.py $(SCHEMA_DIR)/pe.made $(SCHEMA_DIR)/pe.kept \
 	      $(OBJS) $(TEST_OBJS) $(TEST_BINS) $(DEPS)
 	@echo "clean: removed $(LISTING) $(REPORT) $(PATCHED) $(DETOURED) $(BUILD_DIR)/icache_bench $(OBJS) $(TEST_OBJS) $(TEST_BINS) $(DEPS)"
@@ -2215,6 +2320,11 @@ help:
 	@echo '  check-permd'
 	@echo '              the vpermd cross-lane helper, all 8^8 permutations'
 	@echo '  check-isa   prove the built object has no AVX, EVEX or F16C'
+	@echo '  check-scalar'
+	@echo '              BMI, LZCNT and MOVBE lowerings against qemu'
+	@echo '  check-forms every AVX and AVX2 form, rewritten and run against qemu'
+	@echo '  check-integers'
+	@echo '              a Haswell build of real C++, rewritten and run'
 	@echo '  check-reach whether an image needs the rewrite, on a known pair'
 	@echo '  scan        reproduce project.md from $$(TARGET) into $$(BUILD_DIR)'
 	@echo '  coverage    which VEX sites have a lowering rule, and the gaps'

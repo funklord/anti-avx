@@ -1,0 +1,975 @@
+#!/usr/bin/env python3
+"""Any 256-bit instruction, on values laid out in memory.
+
+`detour` keeps a ymm register as its own xmm and a 16-byte slot, and lowers
+most instructions as the SSE form twice. What has no SSE form, or reaches
+across the two halves, has nothing to be done twice: AVX2's gathers,
+masked moves, variable shifts and cross-lane permutes, and a dozen shapes
+of ordinary instructions nobody had met. This lowers those the plain way.
+The operands are written out whole to a stack frame, the result is formed
+there an element at a time, and it is read back into the register and its
+slot. It is slow beside a shuffle and it is right, which for an
+instruction that would otherwise fault is the better end of that trade;
+the ones compilers write in loops have lowerings of their own.
+
+**Everything it uses it puts back**: six general registers, three vector
+ones and the flags, all kept in the frame. So it asks nothing of the site,
+and since every one of these is a three-byte-VEX instruction, at least five
+bytes long, nothing of its neighbours either.
+
+The frame is one `lea`, which the stub's unwind record describes, so a fault
+on the program's memory is dispatched from the right place. The one gap is
+a pair of instructions that moves the flags by the stack and touches no
+memory but its own.
+"""
+
+import re
+import struct
+
+import scalar
+from scalar import JAE, JC, JMP, JNZ, JZ, RAX, RCX, RDX, RSP, Memory
+
+R8, R9, BLOCK = 8, 9, 10
+# The frame: four 32-byte values, three vector saves, the general ones.
+A, B, C, D, VECTORS, GENERALS, FLAGS, FRAME = 0, 32, 64, 96, 128, 176, 224, 232
+SAVED = (RAX, RCX, RDX, R8, R9, BLOCK)
+JGE, JA, JBE = 0x7D, 0x77, 0x76
+OPEN_LENGTH = 8			# the `lea disp32` that opens the frame
+
+
+def frame(at, index=None, scale=0):
+	"""A place in the frame, as an operand."""
+	return Memory(RSP, index, scale, at - FRAME)
+
+
+class Value(scalar.Code):
+	"""`scalar.Code` with the vector moves this needs.
+
+	`fused(operation, at)` gives a call to the helper that rounds an FMA
+	once, and is None where two roundings will do.
+	"""
+
+	def __init__(self, at, fused=None):
+		super().__init__(at)
+		self.fused = fused
+
+	def vector(self, opcode, register, rm, prefix=b""):
+		self.op(b"\x0f" + opcode, register, rm, 32, prefix=prefix)
+
+	def branch(self, opcode):
+		"""With four bytes to say how far: an element can run past 127."""
+		self.out += b"\xe9" if opcode == JMP else bytes((0x0F, opcode + 16))
+		self.out += bytes(4)
+		return len(self.out)
+
+	def land(self, *branches):
+		for at in branches:
+			struct.pack_into("<i", self.out, at - 4, len(self.out) - at)
+
+	def load(self, register, rm):
+		self.vector(b"\x10", register, rm)		# movups
+
+	def save(self, register, rm):
+		self.vector(b"\x11", register, rm)
+
+	def move_stack(self, amount):
+		self.out += b"\x48\x8d\xa4\x24" + struct.pack("<i", amount)
+		self.depth -= amount
+
+	def copy(self, source, target, width=32):
+		"""One element, through rax."""
+		self.move(source, RAX, width)
+		self.store(RAX, target, width)
+
+	def test_sign(self, rm):
+		self.op(b"\x83", 7, rm, 32, b"\0")		# cmpl $0,rm
+
+
+def plus(memory, more):
+	"""The operand `more` bytes on."""
+	if memory.target is not None:
+		return Memory(None, None, 0, 0, memory.target + more)
+	return Memory(memory.base, memory.index, memory.scale,
+	              memory.disp + more)
+
+
+class Site:
+	"""An instruction taken apart, and what its lowering has to reach."""
+
+	def __init__(self, vex, encoding, mnemonic, address, vsib):
+		at = vex["length"]
+		self.vex, self.opcode, self.mnemonic = vex, encoding[at], mnemonic
+		self.wide = bool(vex["L"])
+		modrm = encoding[at + 1]
+		self.reg = (modrm >> 3 & 7) | vex["R"] << 3
+		self.vvvv = vex["vvvv"]
+		self.index = None
+		trailing = len(encoding) - rm_end(encoding, at + 1)
+		self.rm, end = scalar.read_rm(encoding, at + 1, vex["X"], vex["B"],
+		                              address, trailing)
+		if vsib:
+			sib = encoding[at + 2]
+			self.index = (sib >> 3 & 7) | vex["X"] << 3
+			self.scale = sib >> 6
+			self.rm.index, self.rm.scale = None, 0
+		self.immediate = encoding[end] if end < len(encoding) else None
+
+
+def rm_end(encoding, at):
+	"""Where a modrm at `at`, its sib and displacement stop."""
+	mod, low = encoding[at] >> 6, encoding[at] & 7
+	end = at + 1
+	if mod == 3:
+		return end
+	base = low
+	if low == 4:
+		base = encoding[end] & 7
+		end += 1
+	if mod == 1:
+		return end + 1
+	if mod == 2 or (mod == 0 and base == 5):
+		return end + 4
+	return end
+
+
+# -- the operations -----------------------------------------------------------
+#
+# Each is given the values it named already in the frame and leaves the
+# result at D. rax, rcx, rdx, r8 and xmm0 to xmm2 are its own; r9 holds the
+# address of a memory operand that is not simply read whole.
+
+def each(site, size):
+	return range((32 if site.wide else 16) // size)
+
+
+def permute_dwords(code, site):
+	for i in each(site, 4):
+		code.move(frame(A + 4 * i), RAX, 32)
+		code.constant(4, 7, RAX, 32)
+		code.copy(frame(B, RAX, 2), frame(D + 4 * i))
+
+
+def permute_quads(code, site):
+	for i in range(4):
+		code.copy(frame(B + 8 * (site.immediate >> 2 * i & 3)),
+		          frame(D + 8 * i), 64)
+
+
+def permute_in_lane(code, site):
+	"""`vpermilps` and `vpermilpd`, by an immediate or by a register."""
+	size = 4 if site.mnemonic.endswith("s") else 8
+	for i in each(site, size):
+		lane = size * i // 16 * 16
+		if site.immediate is not None:
+			pick = site.immediate >> 2 * (i % 4) & 3 if size == 4 \
+				else site.immediate >> i & 1
+			code.copy(frame(B + lane + size * pick), frame(D + size * i),
+			          8 * size)
+			continue
+		code.move(frame(B + size * i), RAX, 32)
+		# A quadword is picked by bit 1, which is already eight bytes when
+		# scaled by four.
+		code.constant(4, 3 if size == 4 else 2, RAX, 32)
+		code.copy(frame(A + lane, RAX, 2), frame(D + size * i), 8 * size)
+
+
+def blend_dwords(code, site):
+	for i in each(site, 4):
+		code.copy(frame((B if site.immediate >> i & 1 else A) + 4 * i),
+		          frame(D + 4 * i))
+
+
+def shift_each(code, site):
+	size = 8 if site.vex["W"] else 4
+	width = 8 * size
+	extension = {"vpsll": 4, "vpsrl": 5, "vpsra": 7}[site.mnemonic[:5]]
+	for i in each(site, size):
+		code.move(frame(B + size * i), RCX, width)
+		code.move(frame(A + size * i), RAX, width)
+		code.constant(7, width, RCX, width)
+		inside = code.branch(JC)
+		if extension == 7:
+			code.load_constant(width - 1, RCX)
+		else:
+			code.alu(0x31, RAX, RAX, 32)
+		code.land(inside)
+		code.shift(extension, RAX, width)
+		code.store(RAX, frame(D + size * i), width)
+
+
+def broadcast(code, site):
+	size = {"b": 1, "w": 2, "d": 4, "q": 8, "s": 4}[site.mnemonic[-1]]
+	if site.mnemonic == "vbroadcastsd":
+		size = 8
+	if size < 4:
+		code.op(b"\x0f\xb6" if size == 1 else b"\x0f\xb7", RAX, frame(B), 32)
+		code.op(b"\x69", RAX, RAX, 32,
+		        struct.pack("<I", 0x01010101 if size == 1 else 0x00010001))
+	else:
+		code.move(frame(B), RAX, 8 * size)
+	step = max(size, 4)
+	for i in each(site, step):
+		code.store(RAX, frame(D + step * i), 8 * step)
+
+
+def half(code, source, target):
+	if source is None:
+		code.vector(b"\x57", 0, 0)			# xorps
+	else:
+		code.load(0, frame(source))
+	code.save(0, frame(target))
+
+
+def broadcast_half(code, site):
+	half(code, B, D)
+	half(code, B, D + 16)
+
+
+def insert_half(code, site):
+	half(code, A, D)
+	half(code, A + 16, D + 16)
+	half(code, B, D + 16 * (site.immediate & 1))
+
+
+def extract_half(code, site):
+	half(code, A + 16 * (site.immediate & 1), D)
+
+
+def permute_halves(code, site):
+	for i in (0, 1):
+		pick = site.immediate >> 4 * i
+		half(code, None if pick & 8 else (A, A + 16, B, B + 16)[pick & 3],
+		     D + 16 * i)
+
+
+def element_size(site):
+	"""Of a masked move: by the W bit for integers, the name for floats."""
+	if site.mnemonic.startswith("vp"):
+		return 8 if site.vex["W"] else 4
+	return 8 if site.mnemonic.endswith("d") else 4
+
+
+def masked_load(code, site):
+	size = element_size(site)
+	for i in each(site, size):
+		code.alu(0x31, RAX, RAX, 32)
+		code.test_sign(frame(A + size * i + size - 4))
+		clear = code.branch(JGE)
+		code.move(Memory(R9, None, 0, size * i), RAX, 8 * size)
+		code.land(clear)
+		code.store(RAX, frame(D + size * i), 8 * size)
+
+
+def masked_store(code, site):
+	size = element_size(site)
+	for i in each(site, size):
+		code.test_sign(frame(A + size * i + size - 4))
+		clear = code.branch(JGE)
+		code.copy(frame(C + size * i), Memory(R9, None, 0, size * i),
+		          8 * size)
+		code.land(clear)
+
+
+def gather(code, site):
+	"""`reg` where `vvvv`'s sign is clear, memory where it is set.
+
+	A holds the mask, B the indices and D the destination as it was. The
+	mask ends as zero, and so does what the destination has past the last
+	element.
+	"""
+	size = 8 if site.vex["W"] else 4
+	step = 8 if site.opcode & 1 else 4
+	count = (32 if site.wide else 16) // max(size, step)
+	for i in range(count):
+		code.test_sign(frame(A + size * i + size - 4))
+		clear = code.branch(JGE)
+		if step == 4:
+			code.op(b"\x63", RAX, frame(B + 4 * i))		# movslq
+		else:
+			code.move(frame(B + 8 * i), RAX)
+		code.copy(Memory(R9, RAX, site.scale, 0), frame(D + size * i),
+		          8 * size)
+		code.land(clear)
+	for at in range(count * size, 32, 8):
+		code.op(b"\xc7", 0, frame(D + at), 64, struct.pack("<i", 0))
+
+
+def test_bits(code, site):
+	"""`vptest`, `vtestps`, `vtestpd`: ZF from `a & b`, CF from `b & ~a`.
+
+	The answer is put into the saved flags, so restoring them delivers it.
+	"""
+	code.alu(0x31, RCX, RCX, 32)
+	code.alu(0x31, RDX, RDX, 32)
+	for i in each(site, 8):
+		code.move(frame(B + 8 * i), RAX)
+		if site.mnemonic != "vptest":
+			# Only the signs: of both dwords, or of the quadword.
+			code.out += b"\x49\xb8" + struct.pack(
+				"<Q", 0x8000000080000000 if site.mnemonic == "vtestps"
+				else 0x8000000000000000)		# movabs $,%r8
+			code.alu(0x21, R8, RAX, 64)
+		code.move(frame(A + 8 * i), R8)
+		code.alu(0x21, RAX, R8, 64)
+		code.alu(0x09, R8, RCX, 64)
+		code.alu(0x31, R8, RAX, 64)			# b & ~a
+		code.alu(0x09, RAX, RDX, 64)
+	code.op(b"\x81", 4, frame(FLAGS), 32, struct.pack("<i", ~0x8D5))
+	for register, flag in ((RCX, 0x40), (RDX, 0x01)):
+		code.alu(0x85, register, register, 64)
+		some = code.branch(JNZ)
+		code.op(b"\x83", 1, frame(FLAGS), 32, bytes((flag,)))
+		code.land(some)
+
+
+def widen_half_float(code, site):
+	"""`vcvtph2ps`, in integers, so nothing rests on MXCSR."""
+	for i in each(site, 4):
+		code.op(b"\x0f\xb7", RAX, frame(B + 2 * i), 32)
+		code.move(RAX, R8, 32)
+		code.op(b"\x81", 4, R8, 32, struct.pack("<I", 0x8000))
+		code.op(b"\xc1", 4, R8, 32, b"\x10")			# the sign
+		code.op(b"\x81", 4, RAX, 32, struct.pack("<I", 0x7FFF))
+		code.op(b"\x81", 7, RAX, 32, struct.pack("<I", 0x7C00))
+		special = code.branch(JAE)
+		code.op(b"\x81", 7, RAX, 32, struct.pack("<I", 0x400))
+		normal = code.branch(JAE)
+		code.op(b"\x0f\xbd", RDX, RAX, 32)			# bsr
+		zero = code.branch(JZ)
+		# Its top bit, at p, is worth 2^(p - 24).
+		code.load_constant(23, RCX)
+		code.alu(0x29, RDX, RCX, 32)
+		code.shift(4, RAX, 32)
+		code.constant(0, 102, RDX, 32)
+		code.op(b"\xc1", 4, RDX, 32, b"\x17")
+		code.alu(0x01, RDX, RAX, 32)
+		small = code.branch(JMP)
+		code.land(normal)
+		code.op(b"\xc1", 4, RAX, 32, b"\x0d")
+		code.op(b"\x81", 0, RAX, 32, struct.pack("<I", 112 << 23))
+		usual = code.branch(JMP)
+		code.land(special)
+		code.op(b"\xc1", 4, RAX, 32, b"\x0d")
+		code.op(b"\x81", 1, RAX, 32, struct.pack("<I", 0x7F800000))
+		code.op(b"\xf7", 0, RAX, 32, struct.pack("<I", 0x7FFFFF))	# test
+		infinite = code.branch(JZ)
+		code.op(b"\x81", 1, RAX, 32, struct.pack("<I", 0x400000))
+		code.land(zero, small, usual, infinite)
+		code.alu(0x09, R8, RAX, 32)
+		code.store(RAX, frame(D + 4 * i), 32)
+
+
+def narrow_to_half(code, site):
+	"""`vcvtps2ph`, in integers, rounding as the immediate says.
+
+	rax becomes the result, rdx what was cut off it as a fraction of 2^31
+	in a whole unit's place -- zero, below a half, a half or above.
+	"""
+	for i in each(site, 4):
+		code.move(frame(B + 4 * i), RAX, 32)
+		code.move(RAX, R8, 32)
+		code.op(b"\xc1", 5, R8, 32, b"\x1f")			# r8 = sign
+		code.op(b"\x81", 4, RAX, 32, struct.pack("<I", 0x7FFFFFFF))
+		code.alu(0x31, RDX, RDX, 32)
+		code.op(b"\x81", 7, RAX, 32, struct.pack("<I", 0x7F800000))
+		number = code.branch(JC)
+		# Infinity, or a NaN made quiet that keeps its top ten bits.
+		infinite = code.branch(JZ)
+		code.op(b"\xc1", 5, RAX, 32, b"\x0d")
+		code.op(b"\x81", 4, RAX, 32, struct.pack("<I", 0x3FF))
+		code.op(b"\x81", 1, RAX, 32, struct.pack("<I", 0x7E00))
+		quiet = code.branch(JMP)
+		code.land(infinite)
+		code.load_constant(0x7C00, RAX)
+		done = code.branch(JMP)
+		code.land(number)
+		code.op(b"\x81", 7, RAX, 32, struct.pack("<I", 0x47800000))
+		fits = code.branch(JC)
+		# 65536 and up: the largest number, and more than half past it.
+		code.load_constant(0x7BFF, RAX)
+		code.load_constant(0xC0000000, RDX)
+		huge = code.branch(JMP)
+		code.land(fits)
+		code.op(b"\x81", 7, RAX, 32, struct.pack("<I", 0x38800000))
+		normal = code.branch(JAE)
+		# Below 2^-14: the mantissa shifted to units of 2^-24.
+		code.move(RAX, RCX, 32)
+		code.op(b"\xc1", 5, RCX, 32, b"\x17")
+		code.op(b"\x81", 4, RAX, 32, struct.pack("<I", 0x7FFFFF))
+		code.alu(0x85, RCX, RCX, 32)
+		subnormal = code.branch(JZ)
+		code.op(b"\x81", 1, RAX, 32, struct.pack("<I", 0x800000))
+		code.land(subnormal)
+		code.unary(3, RCX, 32)
+		code.constant(0, 126, RCX, 32)				# the shift
+		code.constant(7, 31, RCX, 32)
+		near = code.branch(JBE)
+		code.load_constant(31, RCX)
+		code.land(near)
+		code.move(RAX, RDX, 32)
+		code.shift(5, RAX, 32)
+		# What went, moved up under bit 32, its lowest bit kept sticky.
+		code.unary(3, RCX, 32)
+		code.shift(4, RDX, 32)
+		shifted = code.branch(JMP)
+		code.land(normal)
+		code.op(b"\x81", 5, RAX, 32, struct.pack("<I", 112 << 23))
+		code.move(RAX, RDX, 32)
+		code.op(b"\xc1", 5, RAX, 32, b"\x0d")
+		code.op(b"\xc1", 4, RDX, 32, b"\x13")
+		code.land(huge, shifted)
+		round_half(code, site)
+		code.land(quiet, done)
+		code.op(b"\xc1", 4, R8, 32, b"\x0f")
+		code.alu(0x09, R8, RAX, 32)
+		code.store(RAX, frame(D + 2 * i), 16)
+
+
+def round_half(code, site):
+	"""Add one to eax where edx, the part cut off it, says to."""
+	if site.immediate & 4:
+		code.vector(b"\xae", 3, frame(C))			# stmxcsr
+		code.move(frame(C), RCX, 32)
+		code.op(b"\xc1", 5, RCX, 32, b"\x0d")
+		code.constant(4, 3, RCX, 32)
+	else:
+		code.load_constant(site.immediate & 3, RCX)
+	code.alu(0x85, RDX, RDX, 32)
+	exact = code.branch(JZ)
+	code.constant(7, 1, RCX, 32)
+	nearest = code.branch(JC)
+	down = code.branch(JZ)
+	code.constant(7, 3, RCX, 32)
+	toward_zero = code.branch(JZ)
+	code.alu(0x85, R8, R8, 32)			# up: a positive grows
+	negative = code.branch(JNZ)
+	code.constant(0, 1, RAX, 32)
+	up = code.branch(JMP)
+	code.land(down)
+	code.alu(0x01, R8, RAX, 32)			# down: a negative one does
+	went_down = code.branch(JMP)
+	code.land(nearest)
+	code.op(b"\x81", 7, RDX, 32, struct.pack("<I", 0x80000000))
+	below = code.branch(JC)
+	above = code.branch(JA)
+	code.move(RAX, RCX, 32)				# a tie goes to the even one
+	code.constant(4, 1, RCX, 32)
+	code.alu(0x01, RCX, RAX, 32)
+	tied = code.branch(JMP)
+	code.land(above)
+	code.constant(0, 1, RAX, 32)
+	code.land(exact, toward_zero, negative, up, went_down, below, tied)
+
+
+def blend_by_mask(code, site):
+	"""`vblendvps` and its two kin: C, named by the immediate, chooses."""
+	opcode = {"s": b"\x38\x14", "d": b"\x38\x15",
+	          "b": b"\x38\x10"}[site.mnemonic[-1]]
+	for at in each(site, 16):
+		code.load(0, frame(C + 16 * at))
+		code.load(1, frame(B + 16 * at))
+		code.load(2, frame(A + 16 * at))
+		code.vector(opcode, 2, 1, prefix=b"\x66")
+		code.save(2, frame(D + 16 * at))
+
+
+PREFIXES = (b"", b"\x66", b"\xf3", b"\xf2")
+MAPS = (None, b"", b"\x38", b"\x3a")
+
+
+def lane_wise(code, site):
+	"""An instruction that is its SSE form done to each half.
+
+	Register to register, so that no operand has to be aligned. The upper
+	half takes its own bits of an immediate where the two have their own.
+	"""
+	opcode = MAPS[site.vex["map"]] + bytes((site.opcode,))
+	for at in each(site, 16):
+		code.load(0, frame(A + 16 * at))
+		code.load(1, frame(B + (0 if site.mnemonic in SHIFTS else 16 * at)))
+		code.vector(opcode, 0, 1, prefix=PREFIXES[site.vex["pp"]])
+		if site.immediate is not None:
+			shift = UPPER_IMMEDIATE.get(site.mnemonic, 0) if at else 0
+			code.out.append(site.immediate >> shift & 0xFF)
+		code.save(0, frame(D + (8 if site.mnemonic in NARROWING else 16) * at))
+
+
+def compare(code, site):
+	"""A compare, whose predicate runs to 31 where SSE's is 7.
+
+	Bit 4 only exchanges quiet for signalling, which with exceptions masked
+	is the same answer. A scalar one answers in its lowest element and has
+	the first source's others.
+	"""
+	opcode, prefix = bytes((site.opcode,)), PREFIXES[site.vex["pp"]]
+	predicate = site.immediate & 15
+
+	def one(which, into, left, right):
+		code.load(into, frame(left))
+		code.load(2, frame(right))
+		code.vector(opcode, into, 2, prefix=prefix)
+		code.out.append(which)
+	for at in each(site, 16):
+		left, right = A + 16 * at, B + 16 * at
+		if predicate < 8:
+			one(predicate, 0, left, right)
+		elif predicate in (0xD, 0xE, 0x9, 0xA):		# ge gt nge ngt
+			one({0xD: 2, 0xE: 1, 0x9: 6, 0xA: 5}[predicate], 0, right, left)
+		elif predicate in (0xB, 0xF):			# false, true
+			code.vector(b"\x57", 0, 0)
+			if predicate == 0xF:
+				code.vector(b"\x76", 0, 0, prefix=b"\x66")	# pcmpeqd
+		else:
+			# Equal or unordered, and unequal but ordered.
+			one(0 if predicate == 8 else 4, 0, left, right)
+			one(3 if predicate == 8 else 7, 1, left, right)
+			code.vector(b"\x56" if predicate == 8 else b"\x54", 0, 1)
+		if site.vex["pp"] & 2:
+			code.load(1, frame(left))
+			code.vector(b"\x10", 1, 0, prefix=prefix)	# movss, movsd
+			code.vector(b"\x28", 0, 1)			# movaps
+		code.save(0, frame(D + 16 * at))
+
+
+def widen(code, site):
+	"""`vpmovsxbw` and the rest, whose source is an xmm or less of memory."""
+	opcode = MAPS[site.vex["map"]] + bytes((site.opcode,))
+	for at in each(site, 16):
+		code.load(1, frame(B + WIDENING[site.mnemonic] * at))
+		code.vector(opcode, 0, 1, prefix=PREFIXES[site.vex["pp"]])
+		code.save(0, frame(D + 16 * at))
+
+
+def take_signs(code, site):
+	"""`vmovmskps`, `vmovmskpd`, `vpmovmskb`: rcx gathers the halves."""
+	opcode = bytes((site.opcode,))
+	bits = {"s": 4, "d": 2, "b": 16}[site.mnemonic[-1]]
+	code.alu(0x31, RCX, RCX, 32)
+	for at in each(site, 16):
+		code.load(0, frame(B + 16 * at))
+		code.vector(opcode, RAX, 0, prefix=PREFIXES[site.vex["pp"]])
+		if at:
+			code.op(b"\xc1", 4, RAX, 32, bytes((bits,)))
+		code.alu(0x09, RAX, RCX, 32)
+	if site.reg in SAVED:
+		code.store(RCX, frame(GENERALS + 8 * SAVED.index(site.reg)))
+	else:
+		code.move(RCX, site.reg)
+
+
+def fuse(code, site, negated, kind, first, second, addend):
+	"""A single-precision FMA through `detour`'s helpers, rounded once.
+
+	A helper takes its three numbers in the low lanes of xmm0 and leaves
+	the result in the lowest.
+	"""
+	half(code, C, D)
+	half(code, C + 16, D + 16)
+	for i in each(site, 4) if site.mnemonic.endswith("ps") else (0,):
+		code.vector(b"\x10", 0, frame(first + 4 * i), prefix=b"\xf3")
+		for lane, place in ((1, second), (2, addend)):
+			code.op(b"\x0f\x3a\x21", 0, frame(place + 4 * i), 32,
+			        bytes((lane << 4,)), prefix=b"\x66")		# insertps
+		step = kind
+		if kind in ("maddsub", "msubadd"):
+			step = "msub" if (i % 2 == 0) == (kind == "maddsub") else "madd"
+		code.out += code.fused(negated + step, code.at + len(code.out))
+		code.vector(b"\x11", 0, frame(D + 4 * i), prefix=b"\xf3")
+
+
+def multiply_add(code, site):
+	"""The FMA family: a multiply and an add, or one rounding where asked.
+
+	A is the second operand, B the third and C the destination as it was;
+	the digits of the name say which two are multiplied.
+	"""
+	negated, kind, order, form = FMA_NAME.match(site.mnemonic).groups()
+	double = form[1] == "d"
+	prefix = {"ps": b"", "pd": b"\x66", "ss": b"\xf3", "sd": b"\xf2"}[form]
+	first, second, addend = {"132": (C, B, A), "213": (A, C, B),
+	                         "231": (A, B, C)}[order]
+	if code.fused is not None and not double:
+		fuse(code, site, negated, kind, first, second, addend)
+		return
+	for at in each(site, 16):
+		code.load(0, frame(first + 16 * at))
+		code.load(1, frame(second + 16 * at))
+		code.vector(b"\x59", 0, 1, prefix=prefix)		# the product
+		code.load(1, frame(addend + 16 * at))
+		if kind == "maddsub":
+			code.vector(b"\xd0", 0, 1, prefix=b"\x66" if double else b"\xf2")
+		elif kind == "msubadd":
+			code.vector(b"\x28", 2, 0)
+			code.vector(b"\x5c", 2, 1, prefix=prefix)
+			code.vector(b"\x58", 0, 1, prefix=prefix)
+			code.vector(b"\x3a\x0d" if double else b"\x3a\x0c", 0, 2,
+			            prefix=b"\x66")
+			code.out.append(2 if double else 10)
+		elif negated and kind == "madd":
+			code.vector(b"\x5c", 1, 0, prefix=prefix)
+			code.vector(b"\x28", 0, 1)
+		else:
+			if negated:
+				code.vector(b"\x76", 2, 2, prefix=b"\x66")	# all ones
+				code.vector(b"\x73" if double else b"\x72", 6, 2,
+				            prefix=b"\x66")			# psll
+				code.out.append(63 if double else 31)
+				code.vector(b"\x57", 0, 2)
+			code.vector(b"\x58" if kind == "madd" else b"\x5c", 0, 1,
+			            prefix=prefix)
+		if form[0] == "s":
+			code.load(1, frame(C))
+			code.vector(b"\x10", 1, 0, prefix=prefix)
+			code.vector(b"\x28", 0, 1)
+		code.save(0, frame(D + 16 * at))
+
+
+def shift_by_immediate(code, site):
+	"""The 71 to 73 group: `reg` says which shift, `vvvv` where it goes."""
+	for at in each(site, 16):
+		code.load(0, frame(B + 16 * at))
+		code.vector(bytes((site.opcode,)), site.reg & 7, 0, prefix=b"\x66")
+		code.out.append(site.immediate)
+		code.save(0, frame(D + 16 * at))
+
+
+def copy_value(code, site):
+	"""A load that is only a load, or a move between registers."""
+	half(code, B, D)
+	half(code, B + 16, D + 16)
+
+
+def store_past_cache(code, site):
+	"""`vmovntps` and its kin, as two of the SSE ones."""
+	for at in each(site, 16):
+		code.load(0, frame(A + 16 * at))
+		code.vector(bytes((site.opcode,)), 0, Memory(R9, None, 0, 16 * at),
+		            prefix=PREFIXES[site.vex["pp"]])
+
+
+def store_value(code, site):
+	for at in each(site, 16):
+		code.load(0, frame(A + 16 * at))
+		code.save(0, Memory(R9, None, 0, 16 * at)
+		          if isinstance(site.rm, Memory) else frame(D + 16 * at))
+
+
+CROSSING = {
+	"vblendvps": blend_by_mask, "vblendvpd": blend_by_mask,
+	"vpblendvb": blend_by_mask,
+	"vlddqu": copy_value, "vmovntdqa": copy_value,
+	"vmovntps": store_past_cache, "vmovntpd": store_past_cache,
+	"vmovntdq": store_past_cache,
+	"vpermd": permute_dwords, "vpermps": permute_dwords,
+	"vpermq": permute_quads, "vpermpd": permute_quads,
+	"vpermilps": permute_in_lane, "vpermilpd": permute_in_lane,
+	"vpblendd": blend_dwords,
+	"vpsllvd": shift_each, "vpsllvq": shift_each, "vpsrlvd": shift_each,
+	"vpsrlvq": shift_each, "vpsravd": shift_each,
+	"vpbroadcastb": broadcast, "vpbroadcastw": broadcast,
+	"vpbroadcastd": broadcast, "vpbroadcastq": broadcast,
+	"vbroadcastss": broadcast, "vbroadcastsd": broadcast,
+	"vbroadcastf128": broadcast_half, "vbroadcasti128": broadcast_half,
+	"vinsertf128": insert_half, "vinserti128": insert_half,
+	"vextractf128": extract_half, "vextracti128": extract_half,
+	"vperm2f128": permute_halves, "vperm2i128": permute_halves,
+	"vmaskmovps": masked_load, "vmaskmovpd": masked_load,
+	"vpmaskmovd": masked_load, "vpmaskmovq": masked_load,
+	"vgatherdps": gather, "vgatherdpd": gather, "vgatherqps": gather,
+	"vgatherqpd": gather, "vpgatherdd": gather, "vpgatherdq": gather,
+	"vpgatherqd": gather, "vpgatherqq": gather,
+	"vptest": test_bits, "vtestps": test_bits, "vtestpd": test_bits,
+	"vcvtph2ps": widen_half_float, "vcvtps2ph": narrow_to_half,
+}
+FMA_NAME = re.compile(r"^vf(n?)(maddsub|msubadd|madd|msub)(132|213|231)"
+                      r"([sp][sd])$")
+MOVES = frozenset(("vmovups", "vmovaps", "vmovupd", "vmovapd", "vmovdqu",
+                   "vmovdqa"))
+# The moves that go from `reg` to `rm`.
+MOVES_OUT = frozenset((0x11, 0x29, 0x7F))
+# How many bytes of the source make sixteen of the result.
+WIDENING = {f"vpmov{sign}x{pair}": size for sign in "sz" for pair, size in
+            (("bw", 8), ("wd", 8), ("dq", 8), ("bd", 4), ("wq", 4), ("bq", 2))}
+WIDENING.update(vcvtdq2pd=8, vcvtps2pd=8)
+SIGNS = frozenset(("vmovmskps", "vmovmskpd", "vpmovmskb"))
+
+
+def operation_of(mnemonic, encoding):
+	"""What lowers this, or None."""
+	at = 2 if encoding[0] == 0xC5 else 3
+	opcode, wide = encoding[at], encoding[at - 1] & 4
+	if is_compare(mnemonic, encoding):
+		return compare
+	if mnemonic in CROSSING:
+		if opcode in MASKED_STORES and CROSSING[mnemonic] is masked_load:
+			return masked_store
+		return CROSSING[mnemonic]
+	if FMA_NAME.match(mnemonic):
+		return multiply_add
+	if not wide and mnemonic in SCALARS:
+		return lane_wise
+	if mnemonic in MOVES:
+		return store_value if opcode in MOVES_OUT else copy_value
+	if mnemonic in WIDENING:
+		return widen
+	if wide and mnemonic in SIGNS:
+		return take_signs
+	if opcode in (0x71, 0x72, 0x73) and (
+			mnemonic in SHIFTS or mnemonic in ("vpslldq", "vpsrldq")):
+		return shift_by_immediate
+	if mnemonic in LANE_WISE:
+		return lane_wise
+	return None
+
+
+# The scalar ones, whose other elements are the first source's: what their
+# SSE form leaves in place, so that one half of `lane_wise` is all of it.
+SCALARS = frozenset(f"v{name}{kind}" for kind in ("ss", "sd") for name in
+                    ("add", "sub", "mul", "div", "min", "max", "sqrt",
+                     "round")) | frozenset(("vcvtss2sd", "vcvtsd2ss",
+                                            "vrcpss", "vrsqrtss"))
+
+
+# Those that write no vector register.
+TESTS = frozenset(("vptest", "vtestps", "vtestpd"))
+PAST_CACHE = frozenset(("vmovntps", "vmovntpd", "vmovntdq"))
+# The shifts whose count is one operand for both halves, sixteen bytes of it.
+SHIFTS = frozenset(("vpsllw", "vpslld", "vpsllq", "vpsrlw", "vpsrld",
+                    "vpsrlq", "vpsraw", "vpsrad"))
+# Two quadwords of each half become two dwords, and the result is one xmm.
+NARROWING = frozenset(f"v{name}{width}" for name in
+                      ("cvtpd2ps", "cvtpd2dq", "cvttpd2dq")
+                      for width in ("", "x", "y"))
+# How far up the immediate the upper half's bits begin.
+UPPER_IMMEDIATE = {"vshufpd": 2, "vblendps": 4, "vblendpd": 2, "vmpsadbw": 3,
+                   "vpermilpd": 2}
+# What `lane_wise` does: every one its SSE form twice over.
+LANE_WISE = frozenset("""
+	vaddps vaddpd vsubps vsubpd vmulps vmulpd vdivps vdivpd vminps vminpd
+	vmaxps vmaxpd vaddsubps vaddsubpd vhaddps vhaddpd vhsubps vhsubpd vdpps
+	vsqrtps vsqrtpd vrcpps vrsqrtps vroundps vroundpd vcvtdq2ps vcvtps2dq
+	vcvttps2dq vandps vandpd vandnps vandnpd vorps vorpd vxorps vxorpd
+	vunpcklps vunpckhps vunpcklpd vunpckhpd vshufps vshufpd vblendps vblendpd
+	vmovsldup vmovshdup vmovddup vpaddb vpaddw vpaddd vpaddq vpaddsb vpaddsw
+	vpaddusb vpaddusw vpsubb vpsubw vpsubd vpsubq vpsubsb vpsubsw vpsubusb
+	vpsubusw vpmullw vpmulld vpmulhw vpmulhuw vpmulhrsw vpmuludq vpmuldq
+	vpmaddwd vpmaddubsw vpsadbw vpavgb vpavgw vpminsb vpminsw vpminsd vpminub
+	vpminuw vpminud vpmaxsb vpmaxsw vpmaxsd vpmaxub vpmaxuw vpmaxud vpcmpeqb
+	vpcmpeqw vpcmpeqd vpcmpeqq vpcmpgtb vpcmpgtw vpcmpgtd vpcmpgtq vpand
+	vpandn vpor vpxor vpunpcklbw vpunpcklwd vpunpckldq vpunpcklqdq vpunpckhbw
+	vpunpckhwd vpunpckhdq vpunpckhqdq vpacksswb vpackssdw vpackuswb vpackusdw
+	vpshufb vpsignb vpsignw vpsignd vphaddw vphaddd vphaddsw vphsubw vphsubd
+	vphsubsw vpabsb vpabsw vpabsd vpalignr vmpsadbw vpblendw vpshufd vpshufhw
+	vpshuflw
+""".split()) | SHIFTS | NARROWING
+# Opcodes of the masked moves that store, and of those with the result in
+# the `rm` operand.
+MASKED_STORES = frozenset((0x2E, 0x2F, 0x8E))
+TO_RM = frozenset(("vextractf128", "vextracti128", "vcvtps2ph")) | PAST_CACHE
+# How much of a memory operand is read, where it is not the whole width.
+READS = {
+	"vpbroadcastb": 1, "vpbroadcastw": 2, "vpbroadcastd": 4,
+	"vpbroadcastq": 8, "vbroadcastss": 4, "vbroadcastsd": 8,
+	"vbroadcastf128": 16, "vbroadcasti128": 16, "vinsertf128": 16,
+	"vinserti128": 16,
+}
+
+
+def is_compare(mnemonic, encoding):
+	"""A compare, whose mnemonic has its predicate in it."""
+	return mnemonic.startswith("vcmp") \
+		and encoding[2 if encoding[0] == 0xC5 else 3] == 0xC2
+
+
+def supported(mnemonic, encoding):
+	"""Whether `lower` has an operation for this."""
+	return mnemonic == "vzeroall" \
+		or operation_of(mnemonic, encoding) is not None
+
+
+def lower(sites, at, stand_up, slot_at, fused=None):
+	"""The bytes for one or more instructions at `at`, or None.
+
+	A site is `(vex, encoding, mnemonic, address, flags_live, cleared)`, or a
+	function giving the bytes of a neighbour that does not mind the frame.
+	`cleared` names the registers whose upper half an earlier 128-bit
+	instruction made zero without writing the slot: it is zeroed here,
+	where it is first wanted.
+
+	`stand_up(register, scratch, at)` gives the code that puts the thread's
+	block pointer in a register, and `slot_at(n)` where ymm n's upper half
+	is from there. `fused` is `Value`'s.
+	"""
+	code = Value(at, fused)
+	code.move_stack(-FRAME)
+	for site in sites:
+		if callable(site):
+			code.out += site(code.at + len(code.out))
+		elif not lower_one(code, *site, stand_up, slot_at):
+			return None
+	code.move_stack(FRAME)
+	assert code.depth == 0, "the frame was not given back"
+	return bytes(code.out)
+
+
+def lower_one(code, vex, encoding, mnemonic, address, flags_live, cleared,
+              stand_up, slot_at):
+	"""One instruction in the open frame, everything else left as it was."""
+	if mnemonic == "vzeroall":
+		zero_all(code, stand_up, slot_at)
+		return True
+	operation = operation_of(mnemonic, encoding)
+	if operation is None:
+		return False
+	gathers = operation is gather
+	site = Site(vex, encoding, mnemonic, address, gathers)
+	storing = operation is masked_store
+	for i, register in enumerate(SAVED):
+		code.store(register, frame(GENERALS + 8 * i))
+	code.out += b"\x9c\x58"					# pushfq; pop %rax
+	code.store(RAX, frame(FLAGS))
+	code.move(frame(GENERALS), RAX)
+	for i in range(3):
+		code.save(i, frame(VECTORS + 16 * i))
+	wide = 2 if site.wide else 1
+	memory = isinstance(site.rm, Memory)
+	# What goes where: (register, place, halves).
+	reads = []
+	to_rm = mnemonic in TO_RM or operation is store_value
+	if gathers:
+		# Four quadword indices make four dwords, and eight dword ones
+		# four quadwords' halves: every register is read whole.
+		reads += [(site.vvvv, A, wide), (site.index, B, wide),
+		          (site.reg, D, wide)]
+	elif storing:
+		reads += [(site.vvvv, A, wide), (site.reg, C, wide)]
+	elif to_rm:
+		reads += [(site.reg, B if mnemonic == "vcvtps2ph" else A, wide)]
+	elif mnemonic in TESTS:
+		reads += [(site.reg, A, wide)]
+	elif mnemonic not in UNARY and operation not in (
+			widen, take_signs, copy_value, shift_by_immediate):
+		reads += [(site.vvvv, A, wide)]
+	if operation is multiply_add:
+		reads += [(site.reg, C, wide)]
+	if operation is blend_by_mask:
+		reads += [(site.immediate >> 4, C, wide)]
+	if not memory and not to_rm:
+		reads += [(site.rm, B, 1 if mnemonic in READS
+		           or (mnemonic in SHIFTS and operation is lane_wise)
+		           or operation is widen
+		           or mnemonic == "vcvtph2ps" else wide)]
+	for register, place, _halves in reads:
+		code.save(register, frame(place))
+	if memory:
+		if gathers or storing or operation is masked_load or to_rm:
+			code.op(b"\x8d", R9, site.rm)			# lea
+		else:
+			read_memory(code, site, memory_size(site, operation, wide))
+	code.out += stand_up(BLOCK, RDX, code.at + len(code.out))
+	for register in sorted(cleared):
+		code.vector(b"\x57", 0, 0)
+		code.save(0, Memory(BLOCK, None, 0, slot_at(register)))
+	for register, place, halves in reads:
+		if halves == 2:
+			code.load(0, Memory(BLOCK, None, 0, slot_at(register)))
+			code.save(0, frame(place + 16))
+	operation(code, site)
+	if mnemonic in PAST_CACHE or operation is take_signs \
+			or (operation is store_value and memory):
+		pass
+	elif to_rm and memory:
+		size = 16 if mnemonic != "vcvtps2ph" or site.wide else 8
+		for part in range(0, size, 8):
+			code.copy(frame(D + part), Memory(R9, None, 0, part), 64)
+	elif not storing and mnemonic not in TESTS:
+		target = site.rm if to_rm else site.vvvv \
+			if operation is shift_by_immediate else site.reg
+		if mnemonic == "vcvtps2ph" and not site.wide:
+			code.op(b"\xc7", 0, frame(D + 8), 64, struct.pack("<i", 0))
+		narrow = (to_rm and operation is not store_value) or not site.wide or mnemonic in NARROWING \
+			or (gathers and site.opcode & 1 and not site.vex["W"])
+		result(code, target, not narrow, slot_at)
+	if gathers:
+		half(code, None, A)
+		half(code, None, A + 16)
+		finish(code, site.vvvv, A, slot_at)
+	for i in range(3):
+		code.load(i, frame(VECTORS + 16 * i))
+	if flags_live or mnemonic in TESTS:
+		code.op(b"\xff", 6, frame(FLAGS), 32)			# pushq
+		code.out += b"\x9d"
+	for i, register in enumerate(SAVED):
+		code.move(frame(GENERALS + 8 * i), register)
+	return True
+
+
+def zero_all(code, stand_up, slot_at):
+	"""Every register and every slot, and nothing else changed."""
+	for register in (RDX, BLOCK):
+		code.store(register, frame(GENERALS + 8 * SAVED.index(register)))
+	code.out += stand_up(BLOCK, RDX, code.at + len(code.out))
+	for register in range(16):
+		code.vector(b"\x57", register, register)		# xorps
+	for register in range(16):
+		code.save(0, Memory(BLOCK, None, 0, slot_at(register)))
+	for register in (RDX, BLOCK):
+		code.move(frame(GENERALS + 8 * SAVED.index(register)), register)
+
+
+UNARY = frozenset(("vpermq", "vpermpd", "vcvtph2ps", "vpbroadcastb",
+                   "vpbroadcastw", "vpbroadcastd", "vpbroadcastq",
+                   "vbroadcastss", "vbroadcastsd", "vbroadcastf128",
+                   "vbroadcasti128"))
+
+
+def memory_size(site, operation, wide):
+	"""How many bytes of its memory operand an instruction reads."""
+	mnemonic = site.mnemonic
+	if operation is compare and site.vex["pp"] & 2:
+		return 4 if site.vex["pp"] == 2 else 8
+	if operation is multiply_add and mnemonic[-2] == "s":
+		return 4 if mnemonic[-1] == "s" else 8
+	if mnemonic in SCALARS:
+		return 4 if mnemonic.endswith("ss") and mnemonic != "vcvtsd2ss" \
+			or mnemonic == "vcvtss2sd" else 8
+	if operation is widen:
+		return WIDENING[mnemonic] * wide
+	if mnemonic in SHIFTS:
+		return 16
+	return READS.get(mnemonic, (8 if mnemonic == "vcvtph2ps" else 16) * wide)
+
+
+def read_memory(code, site, size):
+	"""The memory operand into B, no byte past it touched."""
+	if size >= 16:
+		for part in range(0, size, 16):
+			code.load(0, plus(site.rm, part))
+			code.save(0, frame(B + part))
+	elif size == 8:
+		code.vector(b"\x12", 0, site.rm)			# movlps
+		code.save(0, frame(B))
+	elif size == 4:
+		code.vector(b"\x10", 0, site.rm, prefix=b"\xf3")	# movss
+		code.save(0, frame(B))
+	else:
+		code.op(b"\x0f\xb6" if size == 1 else b"\x0f\xb7", RAX, site.rm, 32)
+		code.store(RAX, frame(B), 32)
+
+
+def finish(code, register, place, slot_at):
+	"""A 32-byte value of the frame into a register and its slot."""
+	code.load(0, frame(place + 16))
+	code.save(0, Memory(BLOCK, None, 0, slot_at(register)))
+	if register < 3:
+		half_at = frame(VECTORS + 16 * register)
+		code.load(0, frame(place))
+		code.save(0, half_at)
+	else:
+		code.load(register, frame(place))
+
+
+def result(code, register, wide, slot_at):
+	if not wide:
+		half(code, None, D + 16)
+	finish(code, register, D, slot_at)

@@ -38,7 +38,7 @@ HOST_BASELINE = "Westmere: SSE4.2 + AES-NI + PCLMULQDQ"
 # NDS       three-operand non-destructive source; needs the Class B/C rules
 # SEQUENCE  no single SSE instruction exists; emit several
 # HELPER    no compact sequence exists; call an out-of-line routine
-# GAP       no lowering known -- the translator must refuse the binary
+# GAP       no lowering here -- `whole.py` has it
 ELIDE, DIRECT, NDS, SEQUENCE, HELPER, GAP = (
 	"elide", "direct", "nds", "sequence", "helper", "gap",
 )
@@ -61,6 +61,9 @@ DIRECT_MNEMONICS = frozenset("""
 	vcvtdq2pd vcvtpd2dq vcvttpd2dq
 	vpmovzxbd vpmovzxwd vpmovzxdq vpmovzxwq vpmovzxbw vpmovzxbq
 	vpmovsxbd vpmovsxwd vpmovsxdq vpmovsxwq vpmovsxbw vpmovsxbq
+	vmovsldup vmovntpd vmovntdq vmovntdqa vlddqu vmovhps vmovlpd
+	vpcmpestri vpcmpestrm vpcmpistri vpcmpistrm vphminposuw
+	vaesimc vaeskeygenassist vmaskmovdqu
 """.split())
 
 # Three-operand non-destructive-source forms. The SSE mnemonic is again the
@@ -96,6 +99,8 @@ NDS_MNEMONICS = frozenset("""
 	vcvtss2sd vcvtsd2ss
 	vpaddsb vpaddsw vpsubsb vpsubsw vpmulhw vpmulhuw vpmuldq vpmulhrsw vpavgb vpavgw vpmaxsb
 	vpmaxsd vpmaxuw vpminsb vpminsd vpminuw vpsignb vpsignw vpsignd vphaddsw vphsubsw
+	vpalignr vmpsadbw vrcpss vrsqrtss
+	vaesenc vaesenclast vaesdec vaesdeclast
 """.split())
 
 # objdump disambiguates a few converts by appending an operand-size letter
@@ -166,7 +171,6 @@ AVX_PREDICATES = {
 	"ge_oq": ("le", True, "SSE has no GE predicate -- lowers to le with the "
 	                       "operands exchanged"),
 	"lt_oq": ("lt", False, "quiet variant of lt"),
-	"neq_oq": ("neq", False, "quiet variant of neq"),
 }
 
 # Multi-instruction lowerings. Each entry is a short identifier for the
@@ -218,9 +222,8 @@ HELPER_MNEMONICS = {
 FMA_PATTERN = re.compile(r"^vf(n?)(maddsub|msubadd|madd|msub)(132|213|231)"
                           r"([sp][sd])$")
 
-# Instructions with no lowering at all on this host. Each is a reason the
-# translator would have to refuse a binary, so the list is short by design
-# and every entry says what is actually missing.
+# Instructions with no sequence of register moves. `whole.py` does them on
+# values laid out in memory; what is listed is why this file cannot.
 GAP_MNEMONICS = {
 	"vgatherdps": "AVX2 gather -- no SSE analogue; needs a scalar loop.",
 	"vgatherqps": "AVX2 gather -- no SSE analogue; needs a scalar loop.",
@@ -1070,7 +1073,12 @@ def sample_operands(mnemonic):
 		return ["$0", "%rax", "%xmm1", "%xmm0"]
 	if mnemonic in ("vpshufd", "vpshuflw", "vpshufhw", "vroundps", "vroundpd"):
 		return ["$0", "%xmm1", "%xmm0"]
-	if mnemonic in ("vshufps", "vshufpd", "vblendps", "vblendpd", "vpblendw",
+	if mnemonic in ("vpcmpestri", "vpcmpestrm", "vpcmpistri", "vpcmpistrm",
+	                "vaeskeygenassist"):
+		return ["$0", "%xmm1", "%xmm0"]
+	if mnemonic in ("vmovntdqa", "vlddqu"):
+		return ["(%rsp)", "%xmm0"]
+	if mnemonic in ("vpalignr", "vmpsadbw", "vshufps", "vshufpd", "vblendps", "vblendpd", "vpblendw",
 	                "vdpps", "vdppd", "vroundss", "vroundsd", "vinsertps",
 	                "vpclmulqdq"):
 		return ["$0", "%xmm2", "%xmm1", "%xmm0"]
