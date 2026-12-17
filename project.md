@@ -5,11 +5,12 @@ First read ~/.claude/CLAUDE.md for core directives
 Static rewriting of x86-64 PE binaries built with a whole-program `/arch:AVX` or
 `/arch:AVX2` baseline, so they run on CPUs without AVX.
 
-**Left off (2026-12-13):** Finding 388 took the rewriter to three images from other
-games and fixed what they exposed. **Before that (2026-11-19):** the game folder holds the full `--fma=exact` build for a test;
+**Left off (2026-12-17):** Findings 390 to 399: every form an AVX2 baseline licenses is
+lowered, real Haswell programs run, and the first run on real Windows found the per-thread
+slots outside their block (397). **Before that (2026-11-19):** the game folder holds the full `--fma=exact` build for a test;
 the holder then wants the faster default back, built at `build/Starfield-default.exe` --
-Finding 384's last paragraph has the swap. Open: whether Findings 385 and 386 hold under
-Windows' loader (Open questions). Latest work: Findings 384 to 389.
+Finding 384's last paragraph has the swap. Open: whether an exception inside a stub unwinds
+on Windows as under wine (Open questions).
 
 **Status:** the rewriter works. `tool/detour.py` rewrites **804,925 of 804,948 VEX
 sites -- 99.99%** -- through 202,911 detours, and every `make detour-verify` invariant
@@ -14189,6 +14190,14 @@ number that is easy to compute is not thereby the number the claim needs.
 
 **`make check` was green throughout.** Nothing in the suite exercises a borrowing run with a
 clashing passenger, which is why the fixture had to come from outside it.
+
+### Finding 399 -- code outside `.text` was passed over without a word
+
+**The rewriter reads `.text`, and its report said 100% of that.** An image with AVX code in
+a second executable section would have been called done and crashed. Every x86-64 image of
+the games on this machine was read for one: three have such a section (`.orpc`, `.CLR_UEF`
+and an executable `.rodata`) and none holds a VEX instruction, so nothing has been missed
+and rewriting them is not worth building. The front end counts them now and warns by name.
 
 ### Finding 398 -- the unwinder has been wine's too, and a kit to ask Windows
 

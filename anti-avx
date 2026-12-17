@@ -128,9 +128,9 @@ def left_alone(image):
 	return found
 
 
-def vex_count(path):
-	"""(VEX instructions, instructions) in .text, from objdump's listing."""
-	sweep = subprocess.Popen(["objdump", "-d", "-j", ".text", str(path)],
+def vex_count(path, section=".text"):
+	"""(VEX instructions, instructions) in a section, as objdump lists it."""
+	sweep = subprocess.Popen(["objdump", "-d", "-j", section, str(path)],
 	                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
 	                         text=True, errors="replace")
 	vex = total = 0
@@ -143,6 +143,29 @@ def vex_count(path):
 			vex += 1
 	sweep.wait()
 	return vex, total
+
+
+# IMAGE_SCN_MEM_EXECUTE: the loader lets the section's bytes run.
+SECTION_EXECUTE = 0x20000000
+
+
+def warn_beyond_text(path):
+	"""Name each executable section but `.text` that holds VEX code.
+
+	The rewriter reads `.text` and nothing else, so what is here stays as it
+	is. No image among the games measured has any; one that did was called
+	done without a word. `.avxsse` is the rewrite's own. Finding 399.
+	"""
+	for section in pe_image.headers_of(path).sections:
+		name = section.name.decode("ascii", "replace")
+		if not section.flags & SECTION_EXECUTE or not section.rsize \
+				or name in (".text", ".avxsse"):
+			continue
+		vex, _total = vex_count(path, name)
+		if vex:
+			print(f"anti-avx: WARNING: {vex} VEX instruction(s) in {name}, "
+			      f"which is not rewritten (only .text is): {path} may "
+			      f"still crash on a CPU without AVX", file=sys.stderr)
 
 
 def survey(directory):
@@ -199,6 +222,7 @@ def rewrite_directory(source, output, options):
 		                         str(path)], stdout=subprocess.PIPE, text=True)
 		if judged.returncode == 0:
 			left += 1
+			warn_beyond_text(path)
 			continue
 		print(f"anti-avx: {place} needs rewriting", flush=True)
 		if judged.returncode != 1 or subprocess.run(
@@ -307,6 +331,7 @@ def main(argv):
 		for mnemonic, count in sorted(left_alone(output).items()):
 			print(f"anti-avx: left alone: {count} {mnemonic} -- "
 			      f"{LEFT_ALONE[mnemonic]}")
+		warn_beyond_text(output)
 		print(f"anti-avx: wrote {output}")
 		return 0
 	finally:

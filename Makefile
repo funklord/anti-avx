@@ -1991,7 +1991,8 @@ $(BUILD_DIR)/mingw-front.exe: $(BUILD_DIR)/mingw-symbols.exe anti-avx \
 # are not in the tree, so this pair is what the gate can hold it to.
 # Finding 389.
 check-reach: $(BUILD_DIR)/mingw-avx2.exe $(BUILD_DIR)/mingw-rewritten.exe \
-             $(BUILD_DIR)/mingw-avx2.dll $(BUILD_DIR)/mingw-sse.exe
+             $(BUILD_DIR)/mingw-avx2.dll $(BUILD_DIR)/mingw-sse.exe \
+             fixture/mingw/elsewhere.cpp
 	@./anti-avx --check $(BUILD_DIR)/mingw-avx2.exe > $(BUILD_DIR)/reach-avx2.log; \
 	  test $$? = 1 || { cat $(BUILD_DIR)/reach-avx2.log; \
 	    echo "check-reach: the -mavx2 build was not called a baseline build"; exit 1; }
@@ -2016,6 +2017,22 @@ check-reach: $(BUILD_DIR)/mingw-avx2.exe $(BUILD_DIR)/mingw-rewritten.exe \
 		{ echo "check-reach: the folder was not rewritten as it should"; \
 		  cat $(BUILD_DIR)/folder.log; exit 1; }
 	@echo "check-reach: a folder's baseline images are rewritten, and only they"
+# A kernel placed outside `.text` is not rewritten, and is said not
+# to be; the folder above, with no such code, raises no warning.
+	@set -e; \
+	$(MINGW_CXX) -O1 -mavx2 -static -s -o $(BUILD_DIR)/elsewhere.exe \
+		fixture/mingw/elsewhere.cpp; \
+	./anti-avx $(BUILD_DIR)/elsewhere.exe $(BUILD_DIR)/elsewhere-sse.exe \
+		> $(BUILD_DIR)/elsewhere.log 2>&1 || \
+		{ cat $(BUILD_DIR)/elsewhere.log; exit 1; }; \
+	grep -q "WARNING: .* VEX instruction(s) in other," \
+		$(BUILD_DIR)/elsewhere.log || \
+		{ echo "check-reach: AVX outside .text was passed over"; exit 1; }; \
+	if grep -q WARNING $(BUILD_DIR)/folder.log; then \
+		echo "check-reach: an image with no such code was warned of"; \
+		exit 1; \
+	fi
+	@echo "check-reach: AVX code in another section is warned of"
 
 # **The same programs, to be run on real Windows.** Every gate here runs a
 # rewritten program under wine, whose loader and unwinder are wine's, and
@@ -2344,6 +2361,8 @@ clean:
 	      $(BUILD_DIR)/scalar_original.s $(BUILD_DIR)/scalar_original \
 	      $(BUILD_DIR)/scalar_lowered.s $(BUILD_DIR)/scalar_lowered \
 	      $(addprefix $(BUILD_DIR)/windows-kit/,$(WINDOWS_KIT) run.cmd) \
+	      $(BUILD_DIR)/elsewhere.exe $(BUILD_DIR)/elsewhere-sse.exe \
+	      $(BUILD_DIR)/elsewhere.log \
 	      $(FORMS_OUT) $(BUILD_DIR)/folder.log \
 	      $(BUILD_DIR)/folder-in/game.exe $(BUILD_DIR)/folder-in/plain.exe \
 	      $(BUILD_DIR)/folder-in/bin/lib.dll $(BUILD_DIR)/folder-out/game.exe \

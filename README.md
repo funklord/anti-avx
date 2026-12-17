@@ -112,6 +112,8 @@ rounds single-precision FMA once, bit for bit as the hardware does -- 396
 of Starfield's 421, scalar and packed alike -- at the price of a call per
 element; double-precision FMA still rounds twice. A Steam executable has to be unpacked with Steamless
 first, because its DRM section disassembles as code that is not there.
+Only `.text` is rewritten; AVX code in another executable section, which
+no game measured has, is named in a warning.
 The tool takes the binary as an argument and reads the PE headers,
 `.pdata` and relocations, so a game update means a fresh unpack and a
 rebuild. A new build can contain shapes of code no earlier one had, and
