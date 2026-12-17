@@ -1467,7 +1467,27 @@ check-verify: $(PE_FIXED) $(PE_SOURCES) $(PE_LISTINGS)
 		$(BUILD_DIR)/verify-bad-tlspage.log || \
 		{ echo "check-verify: the tlspage control failed, but not"; \
 		  echo "              through the TLS page check"; exit 1; }
-	@echo "check-verify: all sixteen controls rejected, each by its own check"
+# **The TLS block one slot short**, which wine would not mind and Windows
+# would pay for with a heap block (Finding 397).
+	@set -e; \
+	$(PYTHON) tool/detour.py sabotage $(BUILD_DIR)/sse-ymm.exe \
+		$(BUILD_DIR)/bad-tlsblock.exe tlsblock > /dev/null; \
+	for pair in "tlsblock:ymm:do not reach over the slots"; do \
+		kind=`echo "$$pair" | cut -d: -f1`; \
+		from=`echo "$$pair" | cut -d: -f2`; \
+		want=`echo "$$pair" | cut -d: -f3`; \
+		if timeout 300 $(PYTHON) tool/detour.py verify \
+			$(BUILD_DIR)/pe-$$from.exe $(BUILD_DIR)/bad-$$kind.exe \
+			$(BUILD_DIR)/pe-$$from.asm \
+			> $(BUILD_DIR)/verify-bad-$$kind.log 2>&1; then \
+			echo "check-verify: the $$kind control PASSED verify"; \
+			exit 1; \
+		fi; \
+		grep -q "$$want" $(BUILD_DIR)/verify-bad-$$kind.log || \
+			{ echo "check-verify: the $$kind control failed, but not"; \
+			  echo "              through its own check"; exit 1; }; \
+	done
+	@echo "check-verify: all seventeen controls rejected, each by its own check"
 
 # Build AVX PEs, rewrite them, and run both halves under wine. The originals
 # must fail -- this CPU has no AVX -- and each rewritten one must return its
@@ -2272,6 +2292,7 @@ clean:
 	      $(BUILD_DIR)/bad-tebcall.exe $(BUILD_DIR)/verify-bad-tebcall.log \
 	      $(BUILD_DIR)/sse-runborrow.exe $(BUILD_DIR)/sse-runborrow-tls.exe \
 	      $(BUILD_DIR)/bad-tlspage.exe $(BUILD_DIR)/verify-bad-tlspage.log \
+	      $(BUILD_DIR)/bad-tlsblock.exe $(BUILD_DIR)/verify-bad-tlsblock.log \
 	      $(INTEGER_OUT) $(BUILD_DIR)/scalar_one.s $(BUILD_DIR)/scalar_one.o \
 	      $(BUILD_DIR)/scalar_one.bin $(BUILD_DIR)/scalar_main.c \
 	      $(BUILD_DIR)/scalar_original.s $(BUILD_DIR)/scalar_original \

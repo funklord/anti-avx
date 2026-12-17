@@ -15577,13 +15577,9 @@ def tls_slot(data, want=SLOT):
 
 	Returns `(index VA, offset of the slot in the block, new zero fill)` or
 	None. The slot sits past the module's own template, at the alignment the
-	directory asks for, and `SizeOfZeroFill` is raised to cover it.
-
-	**This is the whole of the file-format half, and `make check-tls` is
-	what says the loader honours it** -- the directory asks for the bytes,
-	the loader allocates and zeroes them per thread, and Finding 138 swept
-	the field to prove the answer depends on its value rather than on the
-	template being copied. Nothing here is remembered from a manual.
+	directory asks for, and `raise_tls_block` makes the template reach over
+	it. Finding 138 measured the loader giving every thread a zero fill, and
+	measured wine; see `TEMPLATE_NAME` for what Windows does.
 	"""
 	global TLS_BLOCK_ALIGNMENT
 	found = tls_directory(data)
@@ -15624,14 +15620,139 @@ def tls_alignment(characteristics):
 TLS_ALIGN_SLOT = 0x00500000
 
 
+# **The per-thread block is the image's TLS template, and nothing more, on
+# Windows.** The directory's `SizeOfZeroFill` asks the loader for zeroed
+# bytes after it. Wine gives them. Windows 11 does not: asked for 328 after a
+# template of 8, `HeapSize` of the block said 24, and every slot lay past the
+# end of a heap block. So the rewrite copies the template into a section of
+# its own with the zeroes written out behind it, and points the directory
+# there, which both loaders copy whole. Finding 397.
+TEMPLATE_NAME = b".avxtpl\0"
+
+
+def relocation_targets(table):
+	"""The RVAs a base relocation table's DIR64 entries move."""
+	found, at = set(), 0
+	while table is not None and at + 8 <= len(table):
+		page, size = struct.unpack_from("<II", table, at)
+		if size < 8 or at + size > len(table):
+			break
+		found.update(page + (entry & 0xFFF) for entry in
+		             struct.unpack_from(f"<{(size - 8) // 2}H", table, at + 8)
+		             if entry >> 12 == IMAGE_REL_BASED_DIR64)
+		at += size
+	return found
+
+
+def relocation_blocks_for(targets):
+	"""Blocks moving each 64-bit address in `targets`, by page."""
+	pages = defaultdict(list)
+	for target in sorted(targets):
+		pages[target & ~0xFFF].append(
+			(IMAGE_REL_BASED_DIR64 << 12) | (target & 0xFFF))
+	out = bytearray()
+	for page, entries in sorted(pages.items()):
+		entries += [0] * (len(entries) % 2)	# IMAGE_REL_BASED_ABSOLUTE
+		out += struct.pack("<II", page, 8 + 2 * len(entries))
+		out += struct.pack(f"<{len(entries)}H", *entries)
+	return bytes(out)
+
+
+def tls_template(data):
+	"""The bytes a thread's block starts as: raw data, then what is zero."""
+	_offset, fields = tls_directory(data)
+	start, size = fields[0] - pe_image.headers(data).image_base, \
+		fields[1] - fields[0]
+	out = bytearray(size)
+	for section in pe_image.headers(data).sections:
+		low = max(start, section.vaddr)
+		high = min(start + size, section.vaddr + section.rsize)
+		if section.raddr and low < high:
+			at = section.raddr + low - section.vaddr
+			out[low - start:high - start] = data[at:at + high - low]
+	return bytes(out)
+
+
+def template_relocations(data, rva):
+	"""What the base relocations must also move once the template is at `rva`:
+	each address the template holds, and the directory's two addresses of it
+	where the image had none there to move."""
+	offset, fields = tls_directory(data)
+	image = pe_image.headers(data)
+	old = base_relocations(data)
+	if old is None:
+		return set()
+	moved, start = relocation_targets(old), fields[0] - image.image_base
+	size = fields[1] - fields[0]
+	here = image.directory(TLS_DIRECTORY)[0]
+	return {rva + target - start for target in moved
+	        if start <= target < start + size} \
+		| ({here, here + 8} - moved)
+
+
 def raise_tls_block(data, zero_fill):
-	"""`set_tls_zero_fill`, and the declared alignment raised to a slot's."""
-	image = bytearray(set_tls_zero_fill(data, zero_fill))
+	"""Give every thread `zero_fill` zeroed bytes past the template, and
+	declare the block aligned to a slot."""
+	template = tls_template(data)
+	image_base = pe_image.headers(data).image_base
+	rva = next_section_rva(data)
+	payload = template + bytes(zero_fill)
+	extra = template_relocations(data, rva)
+	table_at, table = 0, b""
+	if extra:
+		payload += bytes(-len(payload) % 4)
+		table_at = len(payload)
+		table = base_relocations(data) + relocation_blocks_for(extra)
+		payload += table
+	image, got = add_section(data, TEMPLATE_NAME, payload, TLS_SECTION_FLAGS)
+	assert got == rva, "the template section moved"
+	image = bytearray(image)
 	offset, fields = tls_directory(bytes(image))
+	start = image_base + rva
+	struct.pack_into("<QQ", image, offset, start,
+	                 start + len(template) + zero_fill)
+	struct.pack_into("<I", image, offset + 32, 0)
 	if tls_alignment(fields[5]) < SLOT:
 		struct.pack_into("<I", image, offset + 36,
 		                 (fields[5] & ~0x00F00000) | TLS_ALIGN_SLOT)
+	if table:
+		pe_image.set_directory(image, BASERELOC_DIRECTORY, rva + table_at,
+		                       len(table))
 	return bytes(image)
+
+
+def template_problem(before, after, need):
+	"""Why the block `after` gives a thread is not `before`'s and `need` or
+	more zeroes, or None. Both are images; `before` may have no directory."""
+	section = section_named(after, TEMPLATE_NAME)
+	found = tls_directory(after)
+	if section is None or found is None:
+		return "it has no template section"
+	base = pe_image.headers(after).image_base
+	_offset, (start, end, _index, _callbacks, fill, _flags) = found
+	was = tls_template(before) if tls_directory(before) else b""
+	if start != base + section[0] or not len(was) < end - start <= section[1]:
+		return "its directory does not name that section"
+	if fill:
+		return "it still asks for a zero fill, which Windows does not give"
+	if end - start < len(was) + need:
+		return f"its {end - start} bytes do not reach over the slots"
+	block = after[section[2]:section[2] + end - start]
+	if block[:len(was)] != was or any(block[len(was):]):
+		return "its template is not the image's own with zeroes behind it"
+	table = base_relocations(before)
+	if table is not None:
+		moved = relocation_targets(base_relocations(after))
+		here = pe_image.headers(after).directory(TLS_DIRECTORY)[0]
+		wanted = {here, here + 8}
+		if tls_directory(before):
+			old = tls_directory(before)[1][0] - base
+			wanted |= {section[0] + target - old
+			           for target in relocation_targets(table)
+			           if old <= target < old + len(was)}
+		if not wanted <= moved:
+			return "its base relocations do not move all it holds"
+	return None
 
 
 # **A TLS directory of the rewrite's own, where the image has none.** Every
@@ -15742,22 +15863,10 @@ def callback_array(data, payload, index_rva, callback):
 	return bytes(payload), (array_off, len(old) + len(blocks), relocation_off)
 
 
-def set_tls_zero_fill(data, zero_fill):
-	"""Raise `SizeOfZeroFill` so the loader gives every thread the slot."""
-	found = tls_directory(data)
-	if found is None:
-		raise SystemExit("no TLS directory to raise")
-	offset, fields = found
-	if fields[4] >= zero_fill:
-		return bytes(data)
-	image = bytearray(data)
-	struct.pack_into("<I", image, offset + 32, zero_fill)
-	return bytes(image)
-
-
 # **The most sections one rewrite adds**: the TLS page, the pool spill,
-# the stubs, their unwind data and function table, and the index section.
-SECTIONS_ADDED = 6
+# the stubs, their unwind data and function table, the index section and
+# the TLS template.
+SECTIONS_ADDED = 7
 SECURITY_DIRECTORY, DEBUG_DIRECTORY = 4, 6
 
 
@@ -18938,6 +19047,7 @@ SABOTAGE = {
 	"backtarget": "a window widened backwards never buries a branch target",
 	"tebcall": "no call lies inside a TEB save bracket",
 	"tlsalign": "the TLS directory changes only as sanctioned",
+	"tlsblock": "every thread's TLS block reaches over the slots",
 	"tlspage": "a TLS directory the rewrite added is the page it builds",
 	"callbackslot": "an empty callback array gets an array of its own",
 }
@@ -19089,6 +19199,14 @@ def sabotage(patched, output, kind):
 				_v, _vs, raw, _rs = found
 				at = raw + len(PERMIL_POOL)
 				data[at:at + 5] = b"\xe8\x00\x00\x00\x00"
+	if kind == "tlsblock":
+		# One slot short, which is the whole of Finding 397 in miniature:
+		# the block is there, aligned, and ends before the last slot does.
+		found = tls_directory(bytes(data))
+		if found is None:
+			print("detour.py: no TLS directory to sabotage", file=sys.stderr)
+			return 2
+		struct.pack_into("<Q", data, found[0] + 8, found[1][1] - SLOT)
 	if kind == "tlsalign":
 		# **One step past the sanctioned alignment.** `raise_tls_block` may
 		# declare a slot's sixteen bytes and nothing more, so thirty-two in
@@ -21428,14 +21546,10 @@ def apply_all(binary, listing, output):
 	image = bytearray(image)
 	pe_image.set_directory(image, EXCEPTION_DIRECTORY, pdata_rva, len(pdata))
 
-	# **The slot has to be asked for or it is not there.** Raising
-	# `SizeOfZeroFill` is what makes the loader hand every thread the bytes
-	# past the module's template, and `make check-tls` is what proves it
-	# does -- Finding 138 swept the field and got a different answer for
-	# every value, so the pass depends on this write rather than on the
-	# template happening to be copied. Written last, after every section is
-	# added, because the directory is addressed by RVA and nothing here
-	# moves it.
+	# **The slots are past the module's own template, so the template has to
+	# reach them.** Written last, as a section after every other, because
+	# it carries the whole relocation table again where the template holds
+	# addresses. See `TEMPLATE_NAME`.
 	if tls_here is not None:
 		image = bytearray(raise_tls_block(bytes(image), tls_here[2]))
 
@@ -21872,9 +21986,12 @@ def verify(original, patched, listing=None):
 		if found is not None and len(tail_a) == len(tail_b):
 			restored = bytearray(tail_a)
 			at = found[0] + 32 - (raddr + size)
-			ok = 0 <= at and at + 8 <= len(tail_a)
+			ok = 32 <= at and at + 8 <= len(tail_a)
 			if ok:
+				# The template's two addresses and the fill, which
+				# `template_problem` judges below.
 				restored[at:at + 4] = tail_b[at:at + 4]
+				restored[at - 32:at - 16] = tail_b[at - 32:at - 16]
 				# **And the declared alignment, up to a slot's and no
 				# further**, which `raise_tls_block` writes where the image
 				# asked for less. Every other bit of Characteristics must
@@ -21921,7 +22038,8 @@ def verify(original, patched, listing=None):
 						redirected = ok
 						restored[field:field + 8] = tail_b[field:field + 8]
 			if ok and bytes(restored) == bytes(tail_b):
-				raised = struct.unpack_from("<I", bytes(tail_b), at)[0]
+				low, high = struct.unpack_from("<QQ", bytes(tail_b), at - 32)
+				raised = high - low
 		if raised is None:
 			print("verify: FAILED -- sections after .text changed",
 			      file=sys.stderr)
@@ -21932,8 +22050,9 @@ def verify(original, patched, listing=None):
 			# restored, so the line understated what it had allowed --
 			# in the one check whose whole job is to say that nothing
 			# outside `.text` moved. Finding 294.
-			allowed = [f"SizeOfZeroFill, raised to {raised} so the loader "
-			           f"allocates the per-thread slot"]
+			allowed = [f"the TLS template, now {raised} bytes in a section "
+			           f"of the rewrite's so that the loader allocates the "
+			           f"per-thread slots"]
 			if realigned:
 				allowed.append(f"the block's declared alignment, raised to "
 				               f"{SLOT} so a slot may be a packed operand")
@@ -21970,7 +22089,7 @@ def verify(original, patched, listing=None):
 			                              at + TLS_CALLBACKS_AT)[0]
 			want, relocations = tls_page(bytes(a), callback)
 			want = bytearray(want)
-			want[32:36] = b[at + 32:at + 36]
+			want[:16] = b[at:at + 16]	# `template_problem` has these
 			reloc_b = image_b.directory(BASERELOC_DIRECTORY)
 			if bytes(b[at:at + len(want)]) != bytes(want):
 				why = "its bytes are not the page this rewrite builds"
@@ -21985,6 +22104,19 @@ def verify(original, patched, listing=None):
 			print(f"verify: the TLS directory this rewrite added at "
 			      f"0x{base_a + tls_b[0]:x} is the page it builds"
 			      f"{', relocations included' if relocations else ''}")
+	# **The block every thread gets**, which is where the slots are.
+	if section_named(b, TEMPLATE_NAME) is not None \
+			or tls_directory(b) != tls_directory(a):
+		slots_at = tls_for(original)
+		why = template_problem(a, b, slots_at[2] if slots_at else 0)
+		if why:
+			print(f"verify: FAILED -- the image's TLS block changed, and "
+			      f"{why}", file=sys.stderr)
+			problems += 1
+		else:
+			print("verify: every thread's TLS block is the image's own "
+			      "template and then zeroes, written out rather than asked "
+			      "for, with each address in it relocated")
 	# **Relocations this rewrite rebuilt keep every original one**: the
 	# new table must open with the image's own, byte for byte, and every
 	# entry after it must move an address inside a section the rewrite
@@ -21994,6 +22126,9 @@ def verify(original, patched, listing=None):
 	new_relocations = base_relocations(bytes(b))
 	if new_relocations != old_relocations:
 		end_a = sections_end_of(bytes(a)) - pe_image.headers(a).image_base
+		# Or the directory's two addresses of the template, which an image
+		# whose template is empty does not relocate.
+		tls_fields = {image_b.directory(TLS_DIRECTORY)[0] + k for k in (0, 8)}
 		why = None
 		if old_relocations is None or new_relocations is None \
 				or not new_relocations.startswith(old_relocations):
@@ -22008,7 +22143,8 @@ def verify(original, patched, listing=None):
 				for e in struct.unpack_from(f"<{(size - 8) // 2}H", rest,
 				                            k + 8):
 					kind, target = e >> 12, page + (e & 0xFFF)
-					if kind == IMAGE_REL_BASED_DIR64 and target < end_a:
+					if kind == IMAGE_REL_BASED_DIR64 and target < end_a \
+							and target not in tls_fields:
 						why = (f"an added entry moves 0x{target:x}, "
 						       f"inside the original image")
 					elif kind not in (0, IMAGE_REL_BASED_DIR64):

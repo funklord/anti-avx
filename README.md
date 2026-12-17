@@ -101,7 +101,8 @@ Small PEs built by the project itself, one per hazard found, must crash
 unmodified and run correctly once rewritten. Programs compiled by gcc and
 clang with `-mavx2`, a relocated DLL among them, are rewritten and must
 print exactly what their SSE builds print, so the tool is also held to real
-compiler output it did not see written. A structural verifier re-derives every detour from the finished
+compiler output it did not see written. Those programs, and SQLite and
+Eigen built for Haswell, have been run on Windows 11 as well as wine. A structural verifier re-derives every detour from the finished
 image.
 
 **What it does not do.** FMA becomes a multiply and an add, which rounds
@@ -124,8 +125,8 @@ affected. Legacy SSE faults on a 16-byte memory operand that is not
 program's data first wherever it would otherwise name it that way, and
 the verifier refuses an image where it does not. The operands left are
 the rewrite's own per-thread slots, aligned because the rewrite declares
-the alignment in the image's TLS directory -- which wine honours and
-Windows has not yet been seen to. And where the default FMA lowering has
+the alignment in the image's TLS directory, which wine and Windows 11
+both honour. And where the default FMA lowering has
 one spare register, its product of two NaNs can carry the other NaN's
 payload than the hardware's.
 

@@ -14190,6 +14190,37 @@ number that is easy to compute is not thereby the number the claim needs.
 **`make check` was green throughout.** Nothing in the suite exercises a borrowing run with a
 clashing passenger, which is why the fixture had to come from outside it.
 
+### Finding 397 -- Windows gives no zero fill, so the slots were in nobody's memory
+
+**On real Windows the default rewrite wrote every saved upper half past the end of a heap
+block.** The slots lie after the module's own TLS template, and the rewrite asked for the
+room by raising the directory's `SizeOfZeroFill`. Finding 138 swept that field and the
+loader gave exactly what was asked, every time. The loader was wine's.
+
+Found the first time anything here ran on Windows: fmake's Windows 11 VM (10.0.26300),
+which the holder lent on 2026-12-17 for a smaller question, whether Findings 385 and 386
+hold there. Of the programs taken along, SQLite, gcc's kernels and the integer fixture
+printed what they should. The two DLLs died of heap corruption, clang's kernels and the
+codecs of an access violation, and Eigen of a fail-fast. A program that prints its own
+block settled it: asked for 328 bytes after a template of 8, `HeapSize` said 24.
+
+**So the template is copied into a section of the rewrite's, `.avxtpl`, with the zeroes
+written out behind it**, the directory names that, and the fill is zero. Both loaders copy a
+template whole. Where the template holds addresses -- a `thread_local` pointer with an
+initialiser -- their relocations are repeated for the copy, and where the image did not
+relocate the directory's two addresses, having no template, they are added. `verify`
+checks the block is the image's own template and then zeroes, long enough for the last
+slot, and fully relocated; its control takes one slot off the end.
+
+**On Windows 11 all eighteen runs then exit 0**: gcc's, clang's and the Haswell builds, the
+two DLLs loaded relocated, SQLite, the codecs and Eigen each print what their SSE build or
+qemu does, and `--fma=exact` agrees with the hardware reference. The block is 16-byte
+aligned, so Finding 385's declaration is honoured.
+
+**What was measured was true and what was concluded was not.** Every gate that runs a
+rewritten program runs it under wine, and a loader is exactly what wine reimplements.
+`tool` has no Windows gate, the VM being another project's; this run is repeated by hand.
+
 ### Finding 395 -- a negation was read as a zeroing, and its register as dead
 
 **`vxorps signs(%rip),%xmm5,%xmm5` negates `xmm5`, and the scratch scan took it for
@@ -14828,7 +14859,8 @@ fixtures, which declare 16 since Finding 312, are unchanged; `check`, `check-ver
 lowers the scalar single-precision FMA -- `vf[n]m{add,sub}{132,213,231}ss`, 180 of
 Starfield's 421 -- so that it rounds once, bit for bit as the hardware does. The default
 is unchanged, so physics, replay and lockstep code can have exact results on request
-without everyone paying a call per FMA.
+without everyone paying a call per FMA. The holder played a build made with it: "not very
+carefully but it did load a game" (2026-12-17).
 
 **Round to odd through double.** The product of two floats is exact in a double; TwoSum
 gives the double sum and its exact error; where the error is not zero the sum moves one
@@ -24975,12 +25007,10 @@ the project's largest risk.
 
 ## Open questions
 
-- **New (2026-11-19): do Findings 385 and 386 hold under Windows' loader, not only
-  wine's?** Both rest on it: a TLS block declared 16-byte aligned being so (wine aligns
-  it whatever the field says), and a static TLS directory in a DLL loaded with
-  `LoadLibrary` being honoured (since Vista, by the documentation). Nothing here runs
-  Windows; fmake keeps a Windows 11 VM, which is that project's to lend. Blocks only
-  the claim, not the code: `--tls-synth=off` is the A/B. The holder's call.
+- ~~Do Findings 385 and 386 hold under Windows' loader, not only wine's?~~ **Both do,
+  and the thing under them did not** (2026-12-17, on fmake's Windows 11 VM, the holder's
+  yes). The block is 16-byte aligned and a DLL's added directory is honoured; but Windows
+  ignores `SizeOfZeroFill`, so there was no block to speak of. Finding 397.
 - ~~Which build should the game folder hold?~~ **Answered by the holder 2026-11-19**:
   the full exact build for a test, then back to the default. Both are built in `build/`;
   Finding 384's last paragraph says which is installed and how to swap.
