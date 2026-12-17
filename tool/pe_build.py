@@ -5869,6 +5869,45 @@ tls_directory:
 """)
 
 
+# **A negation is not a zeroing**, though its operands name one register:
+# `vxorps signs(%rip),%xmm5,%xmm5` reads xmm5. The subtract has its second
+# source for destination and needs a scratch; xmm0 and xmm1 are its own,
+# xmm2 to xmm4 are read further on, and xmm5 is next named by the negation.
+# Taken for dead, it lost -20 to a copy of the subtract's operand.
+# Finding 395.
+#
+# 10 - 3 = 7, and 7 + 20 + 10 + 20 + 20 = 77.
+PROGRAMS["negated"] = (77, """
+	.text
+	.globl _start
+_start:
+	subq	$40, %rsp
+	vzeroupper
+	vmovss	ten(%rip), %xmm2
+	vmovss	twenty(%rip), %xmm3
+	vmovss	twenty(%rip), %xmm4
+	vmovss	minus(%rip), %xmm5
+	vmovss	three(%rip), %xmm0
+	vmovss	ten(%rip), %xmm1
+	vsubss	%xmm0, %xmm1, %xmm0	/* the site: dst is src2 */
+	vxorps	signs(%rip), %xmm5, %xmm5
+	vaddss	%xmm5, %xmm0, %xmm0
+	vaddss	%xmm2, %xmm0, %xmm0
+	vaddss	%xmm3, %xmm0, %xmm0
+	vaddss	%xmm4, %xmm0, %xmm0
+	vcvttss2si %xmm0, %eax
+	addq	$40, %rsp
+	ret
+func_end:
+	.p2align 4
+signs:	.long 0x80000000, 0x80000000, 0x80000000, 0x80000000
+three:	.float 3.0
+ten:	.float 10.0
+twenty:	.float 20.0
+minus:	.float -20.0
+""")
+
+
 # NO dead general-purpose register at all, which is 949 of the sites the
 # unconditional lowering refuses and 415 of them have what this one has: a
 # callee home space. All seven volatiles are set above the site and read

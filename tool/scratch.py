@@ -53,6 +53,7 @@ completely.
 """
 
 import bisect
+import re
 import sys
 from collections import Counter
 
@@ -75,6 +76,7 @@ FULL_WRITE = frozenset("""
 # Zeroing idioms: the destination is written whole and its previous value is
 # not consulted, even though it appears as a source.
 ZEROING = frozenset("vxorps vxorpd vpxor xorps xorpd pxor".split())
+XMM_OPERAND = re.compile(r"%[xyz]mm\d+$")
 
 CONTROL = ("j", "ret", "loop", "iret", "syscall", "sysret", "int", "ud", "hlt")
 
@@ -413,6 +415,20 @@ def branch_target(operands):
 		return None
 
 
+def zeroes(mnemonic, operands):
+	"""Whether this is an exclusive or of one register with itself.
+
+	**Every operand has to BE the register**, not merely name no other.
+	`vxorps 0x1234(%rip),%xmm5,%xmm5` names one, and negates it: the memory
+	holds sign bits. Asked by the registers named, it read as `xmm5`
+	overwritten unread, and a stub ahead of it took `xmm5` for scratch while
+	the value was still to be negated. Finding 395.
+	"""
+	return mnemonic in ZEROING and len(operands) >= 2 \
+		and XMM_OPERAND.match(operands[-1]) is not None \
+		and all(operand == operands[-1] for operand in operands)
+
+
 def kills_of(mnemonic, registers):
 	"""The register this instruction overwrites without reading, or None."""
 	if not registers:
@@ -421,12 +437,9 @@ def kills_of(mnemonic, registers):
 	sources = []
 	for operand in registers[:-1]:
 		sources.extend(xmm_numbers(operand))
-	if mnemonic in ZEROING and len(registers) >= 2:
-		# dst = src ^ src, with every operand the same register.
-		everything = set(sources) | set(destination)
-		if len(everything) == 1 and destination:
-			return destination[0], sources, destination
-	elif mnemonic in FULL_WRITE and len(destination) == 1:
+	if zeroes(mnemonic, registers):
+		return destination[0], sources, destination
+	if mnemonic in FULL_WRITE and len(destination) == 1:
 		# A register destination, and the source is not the same register
 		# (which would be a no-op rather than a kill).
 		if destination[0] not in sources:
@@ -629,13 +642,13 @@ def dies_here(instructions, index, register, limit=60):
 		sources = []
 		for operand in registers[:-1]:
 			sources.extend(xmm_numbers(operand))
+		if zeroes(mnemonic, registers) and register in destination:
+			return True
 		if register in sources:
 			return False
 		if register in destination:
 			if mnemonic in FULL_WRITE and len(destination) == 1:
 				return register not in sources
-			if mnemonic in ZEROING:
-				return True
 			return False			# partial write leaves it alive
 	return False
 

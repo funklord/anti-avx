@@ -14186,6 +14186,33 @@ number that is easy to compute is not thereby the number the claim needs.
 **`make check` was green throughout.** Nothing in the suite exercises a borrowing run with a
 clashing passenger, which is why the fixture had to come from outside it.
 
+### Finding 395 -- a negation was read as a zeroing, and its register as dead
+
+**`vxorps signs(%rip),%xmm5,%xmm5` negates `xmm5`, and the scratch scan took it for
+`xmm5` being cleared.** `kills_of` looked for an exclusive or of one register with itself
+by collecting the registers its operands name, and a memory operand names none. So a
+site needing a scratch register could be given one whose value was still to be negated.
+The legacy form, `xorps signs(%rip),%xmm5`, was read the same way. This is how every
+compiler negates a float, and it has been so since the scan was written.
+
+It was found by not believing an explanation. The rewritten Eigen program differed from
+qemu in `sin`, `cos`, one SVD and, on a second look, one 4x4 inverse; the first three
+were each platform's C library and it was tempting to say the fourth was as well. The
+inverse was -577387 for -0.0000975. Its `vmulps %xmm14,%xmm15,%xmm14` had been given
+`xmm5`, the reciprocal of the determinant, twenty instructions before the `vxorps` that
+flips its signs.
+
+`verify` passed it. `scratch.walk`, written to check the scan's claims the other way
+round, asks the same `kills_of`. `scratch.zeroes` now wants every operand to be the
+register, and the fixture `negated` is the shape: 77, and 54 before.
+
+**Starfield holds 1,374 exclusive ors with memory**, and at 25 of the 14,092 VEX
+instructions near one the old scan's answer was a live register. None of those asks for one: the default build
+made with only this fix differs in 92 of its 202,928 stubs, and the installed build is
+right in all of them. 48 had saved the register and put it back; in the other 44 it was
+free, 38 by a walk of every path and six read by hand. They differ because the scan now
+also sees that `vxorps %xmm12,%xmm0,%xmm1` overwrites `xmm1`, which it had not.
+
 ### Finding 391 -- a register can be read by an instruction that does not name it
 
 **A stub could take `rax` while the program still needed it, and `verify` passed it.**
