@@ -19,10 +19,13 @@ call :code unwind "sse-unwind.exe" 42
 call :code unwindstub "sse-unwindstub.exe" 42
 call :code unwindspill "sse-unwindspill.exe" 99
 call :code unwindsave "sse-unwindsave.exe" 77
-echo %count% run, %bad% not as expected>> result.txt
+>> result.txt echo %count% run, %bad% not as expected
 type result.txt
 if %bad% neq 0 exit /b 1
 exit /b 0
+
+rem The redirection stands first: after `want 0' cmd would read `0>>' as
+rem one of its standard input, and Windows' then stops there.
 
 rem :same NAME "REFERENCE" "REWRITTEN": both exit 0 and print the same.
 :same
@@ -37,7 +40,7 @@ set said=ok
 if not "!first!!second!!differs!"=="000" set said=FAILED
 if "!first!!second!!differs!"=="002" set said=NOT COMPARED
 if not "!said!"=="ok" set /a bad+=1
-echo %1: !said!, exits !first! and !second!, outputs compare !differs!>> result.txt
+>> result.txt echo %1: !said!, exits !first! and !second!, outputs compare !differs!
 exit /b
 
 rem :code NAME "COMMAND" WANT: it exits with WANT.
@@ -48,5 +51,5 @@ set first=!errorlevel!
 set said=ok
 if not "!first!"=="%3" set said=FAILED
 if !said!==FAILED set /a bad+=1
-echo %1: !said!, exit !first!, want %3>> result.txt
+>> result.txt echo %1: !said!, exit !first!, want %3
 exit /b
