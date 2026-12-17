@@ -44,7 +44,6 @@ nothing loops and nothing is left running.
 
 import os
 import shutil
-import struct
 import subprocess
 import sys
 import tempfile
@@ -54,7 +53,8 @@ HERE = Path(__file__).resolve().parent
 TOOL = HERE / "tool"
 sys.path.insert(0, str(TOOL))
 
-import resync				# noqa: E402 -- the path is set just above
+import pe_image				# noqa: E402 -- the path is set just above
+import resync				# noqa: E402
 
 AMD64 = 0x8664
 
@@ -82,21 +82,9 @@ def fail(message):
 	return 1
 
 
-def headers(path):
-	"""(machine, section names) of a PE image, or None if it is not one."""
-	data = open(path, "rb").read(4096)
-	if data[:2] != b"MZ" or len(data) < 0x40:
-		return None
-	pe = struct.unpack_from("<I", data, 0x3C)[0]
-	if data[pe:pe + 4] != b"PE\0\0":
-		return None
-	machine, count = struct.unpack_from("<HH", data, pe + 4)
-	table = pe + 24 + struct.unpack_from("<H", data, pe + 20)[0]
-	names = []
-	for i in range(count):
-		raw = data[table + i * 40:table + i * 40 + 8]
-		names.append(raw.rstrip(b"\0").decode("latin-1").strip())
-	return machine, names
+def wrapped(image):
+	"""True for an image still in Steam's DRM, which adds a `.bind` section."""
+	return any(section.name.strip() == b".bind" for section in image.sections)
 
 
 def run(step, command, log):
@@ -162,18 +150,18 @@ def survey(directory):
 				continue
 			path = Path(root) / name
 			try:
-				head = headers(path)
-			except OSError:
+				image = pe_image.headers_of(path)
+			except (OSError, SystemExit):		# SystemExit: not a PE32+
 				continue
-			if head is None or head[0] != AMD64:
+			if image.machine != AMD64:
 				continue
 			print(f"anti-avx: reading {path}", file=sys.stderr)
 			vex, total = vex_count(path)
-			found.append((vex, total, ".bind" in head[1], path))
+			found.append((vex, total, wrapped(image), path))
 	found.sort(key=lambda row: (-row[0], str(row[3])))
-	for vex, total, wrapped, path in found:
+	for vex, total, drm, path in found:
 		share = f"{100 * vex / total:5.2f}%" if total else "    -"
-		note = "  (Steam DRM: unpack with Steamless first)" if wrapped else ""
+		note = "  (Steam DRM: unpack with Steamless first)" if drm else ""
 		print(f"{vex:>9,} {share}  {path}{note}")
 	print(f"anti-avx: {len(found)} x86-64 image(s), "
 	      f"{sum(1 for row in found if row[0])} with VEX code")
@@ -209,14 +197,14 @@ def main(argv):
 	if source == output:
 		return fail("OUTPUT must differ from INPUT; the input is read again "
 		            "by the verifier")
-	found = headers(source)
-	if found is None:
-		return fail(f"{source} is not a Windows executable")
-	machine, sections = found
-	if machine != AMD64:
-		return fail(f"{source} is not x86-64 (machine 0x{machine:04x}); "
-		            f"only 64-bit images are rewritten")
-	if ".bind" in sections:
+	try:
+		image = pe_image.headers_of(source)
+	except SystemExit as why:
+		return fail(str(why))
+	if image.machine != AMD64:
+		return fail(f"{source} is not x86-64 (machine "
+		            f"0x{image.machine:04x}); only such images are rewritten")
+	if wrapped(image):
 		return fail(f"{source} is still wrapped in Steam's DRM (a .bind "
 		            f"section); unpack it with Steamless first: "
 		            f"https://github.com/atom0s/Steamless")

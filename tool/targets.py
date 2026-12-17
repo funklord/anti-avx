@@ -62,26 +62,18 @@ import struct
 import sys
 from collections import Counter
 
+import pe_image
+
 
 def sections_of(data):
 	"""{name: (virtual address, size, file offset, raw size)} plus the base."""
-	pe = struct.unpack_from("<I", data, 0x3C)[0]
-	count = struct.unpack_from("<H", data, pe + 6)[0]
-	opt_size = struct.unpack_from("<H", data, pe + 20)[0]
-	opt = pe + 24
-	base = struct.unpack_from("<Q", data, opt + 24)[0]
-	table = opt + opt_size
+	image = pe_image.headers(data)
 	out = {}
-	for i in range(count):
-		off = table + i * 40
-		name = data[off:off + 8].rstrip(b"\0").decode("latin1")
-		vsize, vaddr, rsize, raddr = struct.unpack_from("<IIII", data, off + 8)
-		out[name] = (base + vaddr, max(vsize, rsize), raddr, rsize)
-	return out, base, opt
-
-
-def data_directory(data, opt, index):
-	return struct.unpack_from("<II", data, opt + 112 + index * 8)
+	for section in image.sections:
+		out[section.name.decode("latin1")] = (
+			image.image_base + section.vaddr,
+			max(section.vsize, section.rsize), section.raddr, section.rsize)
+	return out, image.image_base
 
 
 def in_text(address, text):
@@ -89,54 +81,23 @@ def in_text(address, text):
 	return start <= address < start + size
 
 
-def from_reloc(data, sections, base, opt, text):
+def from_reloc(data, base, text):
 	"""Absolute addresses the loader would fix up. Complete, not a guess."""
-	rva, size = data_directory(data, opt, 5)
-	if not rva:
-		return set()
-	# Find the file offset of the relocation directory.
-	offset = None
-	for _name, (vaddr, vsize, raddr, _rsize) in sections.items():
-		if vaddr <= base + rva < vaddr + vsize:
-			offset = raddr + (base + rva - vaddr)
-	if offset is None:
-		return set()
-
 	targets = set()
-	end = offset + size
-	while offset < end - 8:
-		page_rva, block_size = struct.unpack_from("<II", data, offset)
-		if block_size < 8 or offset + block_size > end:
-			break
-		for i in range((block_size - 8) // 2):
-			entry = struct.unpack_from("<H", data, offset + 8 + i * 2)[0]
-			kind, low = entry >> 12, entry & 0xFFF
-			if kind != 10:			# IMAGE_REL_BASED_DIR64
+	for page, entries in pe_image.relocation_blocks(data):
+		for entry in entries:
+			if entry >> 12 != 10:		# IMAGE_REL_BASED_DIR64
 				continue
-			where = base + page_rva + low
 			# Read the pointer that lives there.
-			for _n, (vaddr, vsize, raddr, rsize) in sections.items():
-				if vaddr <= where < vaddr + vsize and raddr:
-					file_at = raddr + (where - vaddr)
-					if file_at + 8 <= len(data):
-						value = struct.unpack_from("<Q", data, file_at)[0]
-						if in_text(value, text):
-							targets.add(value)
-					break
-		offset += block_size
+			at = pe_image.offset(data, page + (entry & 0xFFF))
+			if at is not None and at + 8 <= len(data):
+				value = struct.unpack_from("<Q", data, at)[0]
+				if in_text(value, text):
+					targets.add(value)
 	return targets
 
 
-def file_offset(sections, base, rva):
-	"""Where an RVA's bytes are in the file, or None."""
-	for _n, (vaddr, vsize, raddr, rsize) in sections.items():
-		if vaddr <= base + rva < vaddr + vsize and raddr \
-				and base + rva - vaddr < rsize:
-			return raddr + (base + rva - vaddr)
-	return None
-
-
-def from_pdata(data, sections, base, text):
+def from_pdata(data, base, text):
 	"""Function starts, the handler addresses their unwind info names, and
 	what the C++ handlers' data names.
 
@@ -147,22 +108,15 @@ def from_pdata(data, sections, base, text):
 	every caller that asks that -- and `collect` reports them as a group of
 	their own so that `detour` can tell them apart. Finding 364.
 	"""
-	if ".pdata" not in sections:
-		return set(), set(), set(), set()
-	_vaddr, _vsize, raddr, rsize = sections[".pdata"]
 	starts, handlers = set(), set()
 	parent, carried = {}, {}
-	for i in range(rsize // 12):
-		begin, end, unwind = struct.unpack_from("<III", data, raddr + i * 12)
-		if end <= begin:
-			continue
+	for begin, _end, unwind in pe_image.functions(data):
 		starts.add(base + begin)
-		at = file_offset(sections, base, unwind)
-		if at is None or at + 4 > len(data):
+		at, info = pe_image.unwind_info(data, unwind)
+		if info is None:
 			continue
-		version_flags, _prologue, codes, _frame = data[at:at + 4]
-		flags = version_flags >> 3
-		after = at + 4 + ((codes + 1) & ~1) * 2
+		flags = info.flags
+		after = at + info.tail_offset
 		if flags & 0x4 and after + 12 <= len(data):	# CHAININFO
 			parent[begin] = struct.unpack_from("<III", data, after)
 		elif flags & 0x3 and after + 4 <= len(data):	# E- or UHANDLER
@@ -173,7 +127,7 @@ def from_pdata(data, sections, base, text):
 				handlers.add(base + handler)
 			handlers |= scope_targets(data, after + 4, base, text)
 			carried[begin] = (handler, after + 4)
-	cxx, vouched = cxx_targets(data, sections, base, text, carried)
+	cxx, vouched = cxx_targets(data, base, text, carried)
 	chained = set()
 	for begin in parent:
 		root, depth = parent[begin], 0
@@ -208,7 +162,7 @@ def read_int(data, at):
 	return struct.unpack_from("<i", data, at)[0], at + 4
 
 
-def funcinfo3(data, sections, base, at):
+def funcinfo3(data, at):
 	"""RVAs a `FuncInfo` names: unwind actions and catch funclets.
 
 	The 32-bit-era layout, `__CxxFrameHandler3`'s, recognised by its magic.
@@ -219,22 +173,22 @@ def funcinfo3(data, sections, base, at):
 		"<IiIiI", data, at)
 	out = set()
 	if unwind:
-		where = file_offset(sections, base, unwind)
+		where = pe_image.offset(data, unwind)
 		for i in range(states):
 			out.add(struct.unpack_from("<iI", data, where + 8 * i)[1])
 	if tries:
-		where = file_offset(sections, base, try_map)
+		where = pe_image.offset(data, try_map)
 		for i in range(tries):
 			catches, array = struct.unpack_from("<iI", data,
 			                                    where + 20 * i + 12)
-			table = file_offset(sections, base, array)
+			table = pe_image.offset(data, array)
 			for j in range(catches):
 				out.add(struct.unpack_from("<i", data,
 				                           table + 20 * j + 12)[0])
 	return out - {0}
 
 
-def funcinfo4(data, sections, base, at, begin):
+def funcinfo4(data, at, begin):
 	"""RVAs a `FuncInfo4` names: unwind actions, catch funclets, and the
 	continuations a catch resumes at.
 
@@ -255,7 +209,7 @@ def funcinfo4(data, sections, base, at, begin):
 		try_map, at = read_int(data, at)
 	out = set()
 	if unwind:
-		where = file_offset(sections, base, unwind)
+		where = pe_image.offset(data, unwind)
 		count, where = read_unsigned(data, where)
 		for _ in range(count):
 			kind, where = read_unsigned(data, where)
@@ -267,13 +221,13 @@ def funcinfo4(data, sections, base, at, begin):
 				action, where = read_int(data, where)
 				out.add(action)
 	if try_map:
-		where = file_offset(sections, base, try_map)
+		where = pe_image.offset(data, try_map)
 		count, where = read_unsigned(data, where)
 		for _ in range(count):
 			for _field in range(3):		# try low, try high, catch high
 				_value, where = read_unsigned(data, where)
 			array, where = read_int(data, where)
-			table = file_offset(sections, base, array)
+			table = pe_image.offset(data, array)
 			catches, table = read_unsigned(data, table)
 			for _ in range(catches):
 				kind = data[table]
@@ -296,7 +250,7 @@ def funcinfo4(data, sections, base, at, begin):
 	return out
 
 
-def cxx_targets(data, sections, base, text, carried):
+def cxx_targets(data, base, text, carried):
 	"""(addresses, vouched begins) from every C++ handler's data.
 
 	**A handler routine counts as C++ only if every one of its functions
@@ -319,15 +273,15 @@ def cxx_targets(data, sections, base, text, carried):
 		for begin, at in users:
 			try:
 				info = struct.unpack_from("<I", data, at)[0]
-				where = file_offset(sections, base, info)
+				where = pe_image.offset(data, info)
 				if where is None or in_text(base + info, text):
 					ok = False
 					break
 				if struct.unpack_from("<I", data, where)[0] & ~3 \
 						== 0x19930520:
-					read = funcinfo3(data, sections, base, where)
+					read = funcinfo3(data, where)
 				else:
-					read = funcinfo4(data, sections, base, where, begin)
+					read = funcinfo4(data, where, begin)
 			except (struct.error, TypeError, IndexError):
 				ok = False
 				break
@@ -401,11 +355,11 @@ def scope_targets(data, at, base, text):
 
 def collect(path):
 	data = open(path, "rb").read()
-	sections, base, opt = sections_of(data)
+	sections, base = sections_of(data)
 	text = sections[".text"]
 
-	reloc = from_reloc(data, sections, base, opt, text)
-	starts, handlers, chained, cxx = from_pdata(data, sections, base, text)
+	reloc = from_reloc(data, base, text)
+	starts, handlers, chained, cxx = from_pdata(data, base, text)
 	# **No switch tables here any more; see `detour.switch_targets`.**
 	# `from_switch_tables` looked for runs of `table + value`, which is the
 	# MSVC x86 form, and this x64 binary holds RVAs. It found 14,789

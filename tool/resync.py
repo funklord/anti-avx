@@ -26,9 +26,10 @@ within `REACH` bytes is a failure, not a guess. Finding 347.
 """
 
 import bisect
-import struct
 import subprocess
 import sys
+
+import pe_image
 
 OBJDUMP = "objdump"
 # How far a fresh decode may run before it must meet the original sweep.
@@ -46,9 +47,7 @@ def symbol_count(path):
 	none lands inside a window passes over an empty set. Starfield is
 	stripped, so this went unseen until a mingw build. Finding 382.
 	"""
-	data = open(path, "rb").read(4096)
-	pe = struct.unpack_from("<I", data, 0x3C)[0]
-	return struct.unpack_from("<I", data, pe + 16)[0]
+	return pe_image.headers_of(path).symbol_count
 
 
 def refuse_symbols(path):
@@ -68,28 +67,9 @@ def pdata_starts(path):
 def pdata_ranges(path):
 	"""(begin, end) of every function the exception directory names."""
 	data = open(path, "rb").read()
-	pe = struct.unpack_from("<I", data, 0x3C)[0]
-	opt = pe + 24
-	base = struct.unpack_from("<Q", data, opt + 24)[0]
-	rva, size = struct.unpack_from("<II", data, opt + 112 + 3 * 8)
-	if not rva or not size:
-		return set()
-	sections = struct.unpack_from("<H", data, pe + 6)[0]
-	table = opt + struct.unpack_from("<H", data, pe + 20)[0]
-	at = None
-	for i in range(sections):
-		vsize, va, _rsize, raw = struct.unpack_from("<IIII", data,
-		                                           table + i * 40 + 8)
-		if va <= rva < va + vsize:
-			at = raw + rva - va
-	if at is None:
-		return set()
-	out = []
-	for i in range(size // 12):
-		begin, end = struct.unpack_from("<II", data, at + i * 12)
-		if end > begin:
-			out.append((base + begin, base + end))
-	return sorted(out)
+	base = pe_image.headers(data).image_base
+	return [(base + begin, base + end)
+	        for begin, end, _unwind in pe_image.functions(data)]
 
 
 def branch_starts(binary):

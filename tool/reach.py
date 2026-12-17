@@ -50,6 +50,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import detour				# noqa: E402 -- the path is set just above
+import pe_image				# noqa: E402
 
 MAX_FUNCTIONS = 200_000
 MAX_STEPS = 4_000
@@ -66,14 +67,11 @@ CONDITIONAL = re.compile(r"^j(?!mp)|^loop")
 
 def roots(data):
 	"""[(name, address)]: the entry point and every exported function."""
-	pe = struct.unpack_from("<I", data, 0x3C)[0]
-	opt = pe + 24
-	base = struct.unpack_from("<Q", data, opt + 24)[0]
-	out = []
-	entry = struct.unpack_from("<I", data, opt + 16)[0]
-	if entry:
-		out.append(("entry", base + entry))
-	rva, size = struct.unpack_from("<II", data, opt + 112)
+	image = pe_image.headers(data)
+	base, out = image.image_base, []
+	if image.entry:
+		out.append(("entry", base + image.entry))
+	rva, size = image.directory(pe_image.EXPORT_DIRECTORY)
 	at = detour.rva_to_offset(data, rva) if rva else None
 	if at is None:
 		return out
@@ -144,8 +142,7 @@ def reached(path, rows, order):
 def share(path, rows, order):
 	"""(functions reached through direct calls, how many hold VEX)."""
 	data = open(path, "rb").read()
-	pe = struct.unpack_from("<I", data, 0x3C)[0]
-	base = struct.unpack_from("<Q", data, pe + 24 + 24)[0]
+	base = pe_image.headers(data).image_base
 	ends = {base + begin: base + end
 	        for begin, end, _unwind in detour.existing_pdata(data)}
 	queue = collections.deque(address for _name, address in roots(data))

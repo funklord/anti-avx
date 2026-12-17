@@ -142,6 +142,8 @@ tool/patch.py          in-place patching, and the encoding primitives
                        everything else uses
 tool/detour.py         the rewriter: plan, apply, verify, census, frontier,
                        selftest
+tool/pe_image.py       the PE headers, read and written in one place, from
+                       pe.situ by way of situ's generated/pe.py
 tool/targets.py        branch targets from .reloc, .pdata, .xdata, switch
                        tables and SEH scope tables
 tool/outside.py        the code .pdata does not describe

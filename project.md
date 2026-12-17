@@ -14186,6 +14186,48 @@ number that is easy to compute is not thereby the number the claim needs.
 **`make check` was green throughout.** Nothing in the suite exercises a borrowing run with a
 clashing passenger, which is why the fixture had to come from outside it.
 
+### Finding 390 -- one reader for the headers, and situ's offsets in it
+
+**Every tool reads a PE through `tool/pe_image.py` now** (2026-12-17, the holder's
+decision of 2026-12-16 on situ's proposal). Eight tools had found the PE header from
+0x3C at 45 places and re-derived the directories, the section table and `.pdata` after
+it by counted offsets, none of it checked against the file's length. The layout is in
+`tool/pe.situ`, copied from situ's `example/pe` with the optional header's entry point,
+alignments and sizes and the section entry's file pointers named, because the rewriter
+reads and writes those. `situc` makes `tool/generated/pe.py` from it. That file is
+committed, so rewriting a binary needs no situ, and `make schema` (in `check`) holds it
+to the schema; `make schema-write` regenerates it.
+
+**Old and new readers were run side by side before the old went**: 25 readings each of
+`Starfield-unpacked.exe`, 155 PE fixtures and 170 distinct files from the Steam library.
+94 of the 170 are 64-bit. Every difference was one of these, and each was the old
+reading's fault:
+
+- **A function table outside a section called `.pdata` was not seen.** Three .NET
+  ReadyToRun DLLs keep theirs elsewhere, named only by the directory, as the loader
+  wants it. `patch.function_ranges` answered None, which its callers take as *no
+  restriction*, and `targets.from_pdata` gave no function starts to block: the unsafe
+  direction, both of them. The directory is what is read now. Images this tool has
+  rewritten differ the same way, their new table being in a section of the rewrite's.
+- **A 32-bit image was read as a 64-bit one.** 76 files; each is refused by name now,
+  as is a file that is no PE or ends inside its own headers.
+
+`saved_xmm_map` had the section entry's fields one slot out, calling the raw size the
+virtual one; harmless, as it took the larger of the two. And `rva_to_offset` answered an
+address in a section's zero fill with the next section's bytes; it answers None now. No
+image measured asks for one.
+
+**Headers go through situ's views; long tables are unpacked in bulk.** Starfield's
+236,427 `.pdata` rows take 4.4 s through a view each and 0.2 s with `iter_unpack`, so
+`function_table` does the second and checks the first row against the view. `headers` is
+cached on the header's bytes, so an edited image is read again.
+
+**What it does not cover** is what the schema does not: FuncInfo3 and FuncInfo4, import
+and export tables, the TLS directory's own fields, and `pe_build.py`, which writes
+fixtures and stays an independent witness. `tool/test_pe_image.py` lays its image out by
+hand for the same reason: with two fields of the schema swapped, five of its eight tests
+fail.
+
 ### Finding 389 -- whether an image needs the rewrite at all, asked early
 
 **The holder asked for it after Finding 388** (2026-12-13): a non-exhaustive check that

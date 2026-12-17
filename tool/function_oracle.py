@@ -111,15 +111,10 @@ def filled(original, rewrite, listing, out):
 	"""A copy of the rewrite with its load-time placeholders filled, and
 	every surviving VEX instruction made a `ud2`."""
 	data = bytearray(Path(rewrite).read_bytes())
-	pe = struct.unpack_from("<I", data, 0x3C)[0]
-	count = struct.unpack_from("<H", data, pe + 6)[0]
-	optional = struct.unpack_from("<H", data, pe + 20)[0]
 	found = None
-	for i in range(count):
-		at = pe + 24 + optional + 40 * i
-		if data[at:at + 8].rstrip(b"\0") != b".avxsse":
-			continue
-		size, offset = struct.unpack_from("<II", data, at + 16)
+	stubs = detour.section_named(data, detour.SECTION_NAME)
+	if stubs is not None:
+		_vaddr, _vsize, offset, size = stubs
 		blob = bytes(data[offset:offset + size])
 		index = detour.index_placeholders(blob)
 		low, high = detour.teb_placeholders(blob)

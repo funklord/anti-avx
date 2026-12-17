@@ -33,7 +33,7 @@ Finding 296.
 
 import sys, struct
 sys.path.insert(0, "tool")
-import detour, pe_build
+import detour, pe_build, pe_image
 
 # Four of the 66 are the game's own and are not on this machine; the rest
 # wine provides. Dropping them is what makes the answer a floor.
@@ -48,14 +48,10 @@ def starfield_imports(path):
 	to resolve -- inventing one would fail the load and read as 53.
 	"""
 	data = open(path, "rb").read()
-	pe = struct.unpack_from("<I", data, 0x3C)[0]
-	rva, _size = struct.unpack_from("<II", data, pe + 24 + 112 + 8)
+	rva, _size = pe_image.headers(data).directory(pe_image.IMPORT_DIRECTORY)
 
 	def at(r):
-		for vaddr, vsize, raddr, _rsize in detour.sections_of(data):
-			if vaddr <= r < vaddr + vsize:
-				return raddr + (r - vaddr)
-		return None
+		return pe_image.offset(data, r)
 
 	def cstr(off):
 		return data[off:data.index(b"\0", off)].decode("ascii", "replace")
@@ -183,9 +179,8 @@ def main(argv):
 	assert rva2 == rva, "section moved"
 	out = bytearray(out)
 
-	pe = struct.unpack_from("<I", out, 0x3C)[0]
-	opt = pe + 24
-	struct.pack_into("<II", out, opt + 112 + 1 * 8, rva, (len(dlls) + 1) * 20)
+	pe_image.set_directory(out, pe_image.IMPORT_DIRECTORY, rva,
+	                       (len(dlls) + 1) * 20)
 
 	# patch the call displacement: rip-relative from the end of the instruction
 	where = out.find(struct.pack("<I", CALL_MARK))

@@ -48,13 +48,13 @@ or from `detour.py verify`, which already holds all three.
 import bisect
 import hashlib
 import re
-import struct
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import detour
+import pe_image
 # `cpuid` and `xgetbv`, by encoding. Matching bytes AND mnemonic means a
 # disassembler that renames one cannot hide a site, and a byte pattern
 # sitting inside some other instruction cannot invent one.
@@ -136,8 +136,7 @@ def image_base(data):
 	hardcoded base would agree with it by construction and disagree with
 	every other binary silently.
 	"""
-	pe = struct.unpack_from("<I", data, 0x3C)[0]
-	return struct.unpack_from("<Q", data, pe + 24 + 24)[0]
+	return pe_image.headers(data).image_base
 
 
 def text_window(data):

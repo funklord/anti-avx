@@ -1,0 +1,161 @@
+// From situ's example/pe/pe.situ, with the optional header's entry point,
+// alignments and sizes named, which the rewriter reads and writes. The code
+// in tool/generated is made from this file by `make schema-write`.
+//
+// A 64-bit Windows executable's headers: the PE32+ image (Microsoft, "PE
+// Format"). What a loader, a disassembler or a binary translator reads
+// before anything else -- and what is usually read by hand: the PE header's
+// offset from 0x3C, the optional header's fields at offsets counted from
+// there, directory `i` at `opt + 112 + i * 8`, the section table wherever
+// the optional header's stated size ends.
+//
+// Read in two steps, since the DOS stub is a program of any length: a
+// `dos_header` at 0, whose `pe_at` says where the `pe_header` begins.
+
+target buffer;
+endian little;
+bit_order lsb_first;
+
+// All a PE keeps of the DOS header: its magic, and where the PE header is.
+struct dos_header {
+	u16  magic [must_eq = 0x5A4D];          // "MZ"
+	u8   stub[58];
+	u32  pe_at;
+}
+
+// An address and a size in the loaded image; both zero where the image has
+// no such table.
+struct data_directory {
+	u32  rva;
+	u32  size;
+}
+
+// Directories by index: 0 exports, 1 imports, 3 exceptions (.pdata), 5 base
+// relocations, 9 TLS, 14 the CLR's. The count is a field, so a short table
+// is no out-of-bounds read of a fixed sixteen.
+struct optional_header {
+	u16             magic [must_eq = 0x20B];        // PE32+: 64-bit
+	u8              linker_to_uninitialised[14];
+	u32             entry;                          // 0 where there is none
+	u32             code_base;
+	u64             image_base;
+	u32             section_alignment;
+	u32             file_alignment;
+	u8              versions[16];
+	u32             image_size;
+	u32             headers_size;                   // the section table ends within it
+	u8              checksum_to_heap[40];
+	u32             loader_flags;
+	u32             directory_count [max = 16];
+	data_directory  directories[directory_count];
+}
+
+struct section_header {
+	u8   name[8];                           // NUL-padded, not terminated
+	u32  virtual_size;
+	u32  virtual_address;
+	u32  raw_size;
+	u32  raw_at;
+	u32  relocations_at;                    // file offsets, zero in an image
+	u32  lines_at;
+	u16  relocation_count;
+	u16  line_count;
+	u32  characteristics;
+}
+
+// `optional` is framed by the size the file states for it, so the section
+// table starts where that says, not where a fixed header would end.
+struct pe_header {
+	u32             signature [must_eq = 0x4550];   // "PE\0\0"
+	u16             machine;
+	u16             section_count;
+	u32             timestamp;
+	u32             symbols_at;
+	u32             symbol_count;
+	u16             optional_size;
+	u16             characteristics;
+	u8              optional[optional_size] [holds = optional_header];
+	section_header  sections[section_count];
+}
+
+// `.pdata`: one function the unwinder can step out of, its code's bounds
+// and its unwind info, all relative to the image base.
+struct runtime_function {
+	u32  begin;
+	u32  end;
+	u32  unwind;
+}
+
+// What the unwinder does to leave a function: how many bytes of prologue,
+// the codes that undo them in two-byte slots, padded to an even count,
+// then what the flags ask for -- the exception handler's address, or the
+// function this fragment's unwinding continues in. Bit 0 a handler, bit 1 a
+// termination handler, bit 2 a chain; the handler's own data follows its
+// address and is the language's, not the format's.
+struct no_more { }
+
+struct handler {
+	u32  address;
+}
+
+struct unwind_info {
+	u3   version [min = 1, max = 2];
+	u5   flags;
+	u8   prologue_size;
+	u8   code_count;
+	u4   frame_register;
+	u4   frame_offset;
+	u16  codes[code_count];
+	reserved u16 [code_count & 1];
+	variant tail switch (flags) {
+		case 0: no_more           end;
+		case 1: handler           exception;
+		case 2: handler           termination;
+		case 3: handler           both;
+		case 4: runtime_function  chained;
+		default: no_more          unknown;
+	}
+}
+
+// A relocation block: the pointers of one 4096-byte page the loader fixes
+// up when the image moves, twelve bits of offset each and how to fix it
+// (3 = 32 bits, 10 = 64, 0 = padding). A block's size includes its own
+// eight bytes and frames its entries, so a size short of eight or odd is
+// refused instead of walked past.
+struct relocation [allow_straddle] {
+	u12  offset;
+	u4   kind;
+}
+
+struct relocation_list {
+	relocation  all[remaining];
+}
+
+struct relocation_block {
+	u32  page;
+	u32  size [min = 8];
+	u8   entries[size - 8] [holds = relocation_list];
+}
+
+// The base relocation directory, its blocks one after another to the
+// directory's stated size.
+struct relocations {
+	relocation_block  blocks[remaining];
+}
+
+// Nothing runs backwards: an end before its begin names no function.
+when runtime_function.end <= runtime_function.begin
+	refuse empty_function "a runtime function ends where it begins or before";
+
+// What a reader relies on, and what one reading PE by hand writes as
+// numbers: where the DOS header says the PE header is, and the fields of
+// the COFF header and the optional header at constant offsets, the
+// directories right after the count that says how many there are.
+require offset(dos_header.pe_at) == 0x3C;
+require absolute_static(pe_header.section_count);
+require absolute_static(pe_header.optional_size);
+require absolute_static(optional_header.image_base);
+require absolute_static(optional_header.entry);
+require offset(optional_header.section_alignment) == 32;
+require offset(optional_header.image_size) == 56;
+require offset(optional_header.directories) == 112;

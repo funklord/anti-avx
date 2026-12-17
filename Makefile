@@ -77,7 +77,7 @@ GENERATED  = $(BUILD_DIR)/lowering_cases.s $(BUILD_DIR)/lowering_cases.inc
 TEST_BIN   = $(BUILD_DIR)/f16c_test
 DEPS       = $(OBJS:.o=.d) $(TEST_OBJS:.o=.d)
 
-.PHONY: all test check style style-source style-tool style-docs verify check-verify \
+.PHONY: all test check schema schema-write check-image style style-source style-tool style-docs verify check-verify \
         check-f16c \
         check-f16c-exhaustive check-f16c-oracle check-fmaddsub check-permil \
         check-isa check-mingw check-reach \
@@ -104,11 +104,49 @@ all: $(OBJS)
 test: check-aliasing check-lowering check-f16c check-fmaddsub \
       check-permil check-permd
 
-check: style verify check-verify check-aliasing check-lowering check-isa \
+check: style schema check-image verify check-verify check-aliasing check-lowering check-isa \
        check-f16c check-f16c-oracle check-fmaddsub check-permil check-permd check-span \
        check-fma
 
 style: style-tool style-source style-docs
+
+# **What situ generated is committed, and held to its schema**: tool/pe.situ
+# is the source and tool/generated/pe.py what `situc` makes of it, so running
+# the rewriter needs no situ. This regenerates with the installed situc and
+# compares; without one it is skipped, saying so. The code came from situ
+# 1.04, so an older one is refused by name. The first line names the situc
+# that wrote it and is left out. `make schema-write` puts new code in place.
+SITUC     ?= situc
+SITUC_MIN  = 1.04
+SCHEMA_DIR = $(BUILD_DIR)/schema
+
+schema:
+	@test -n "$(BUILD_DIR)" || { echo "schema: BUILD_DIR is empty, refusing" >&2; exit 1; }
+	@if ! command -v "$(SITUC)" >/dev/null; then \
+		echo "schema: SKIPPED -- no $(SITUC), so tool/generated was NOT checked; install the situc package, or set SITUC"; \
+		exit 0; \
+	 fi; \
+	 have=$$("$(SITUC)" --version | awk 'NR==1 {print $$2}'); \
+	 if [ -z "$$have" ] || [ "$$(printf '%s\n%s\n' "$(SITUC_MIN)" "$$have" | sort -V | head -1)" != "$(SITUC_MIN)" ]; then \
+		echo "schema: $(SITUC) is '$$have'; tool/generated needs $(SITUC_MIN) or later -- update the situc package" >&2; \
+		exit 1; \
+	 fi; \
+	 mkdir -p "$(SCHEMA_DIR)" && \
+	 "$(SITUC)" build --target python --single-file tool/pe.situ --out "$(SCHEMA_DIR)" >/dev/null && \
+	 tail -n +2 "$(SCHEMA_DIR)/pe.py" > "$(SCHEMA_DIR)/pe.made" && \
+	 tail -n +2 tool/generated/pe.py > "$(SCHEMA_DIR)/pe.kept" && \
+	 { cmp "$(SCHEMA_DIR)/pe.made" "$(SCHEMA_DIR)/pe.kept" || \
+	   { echo "schema: tool/generated/pe.py is not what tool/pe.situ makes; run make schema-write" >&2; exit 1; }; } && \
+	 echo "schema: tool/generated/pe.py is that of tool/pe.situ, by situc $$have"
+
+schema-write:
+	@command -v "$(SITUC)" >/dev/null || { echo "schema-write: no $(SITUC); install the situc package, or set SITUC" >&2; exit 1; }
+	$(SITUC) build --target python --single-file tool/pe.situ --out tool/generated
+
+# The header reader every tool goes through, on an image its test lays out
+# by hand, so that the schema is not its own witness.
+check-image:
+	$(PYTHON) tool/test_pe_image.py
 
 # Assemble every lowering rule and prove no VEX prefix survives. Needs no
 # game binary, so it belongs in `check` where `scan` and `coverage` do not.
@@ -656,7 +694,8 @@ detour-plan: $(LISTING)
 # between them and `apply` is the defect `place_stubs` exists to prevent.
 SPILL_FLAGS ?=
 
-$(DETOURED): $(TARGET) $(LISTING) tool/detour.py tool/patch.py | $(BUILD_DIR)
+$(DETOURED): $(TARGET) $(LISTING) tool/detour.py tool/patch.py \
+             tool/pe_image.py tool/generated/pe.py | $(BUILD_DIR)
 	$(PYTHON) tool/detour.py $(SPILL_FLAGS) apply $(TARGET) $(LISTING) $@
 
 detour: $(DETOURED)
@@ -1102,7 +1141,8 @@ $(BUILD_DIR)/pe-%.asm: $(BUILD_DIR)/pe-%.exe tool/resync.py
 
 $(BUILD_DIR)/sse-%.exe: $(BUILD_DIR)/pe-%.exe $(BUILD_DIR)/pe-%.asm \
                            tool/detour.py tool/patch.py tool/outside.py \
-                           tool/scratch.py tool/targets.py tool/lower.py
+                           tool/scratch.py tool/targets.py tool/lower.py \
+                           tool/pe_image.py tool/generated/pe.py
 	$(PYTHON) tool/detour.py apply $(BUILD_DIR)/pe-$*.exe \
 	          $(BUILD_DIR)/pe-$*.asm $@
 
@@ -2129,6 +2169,7 @@ clean:
 	      $(BUILD_DIR)/bad-tebcall.exe $(BUILD_DIR)/verify-bad-tebcall.log \
 	      $(BUILD_DIR)/sse-runborrow.exe $(BUILD_DIR)/sse-runborrow-tls.exe \
 	      $(BUILD_DIR)/bad-tlspage.exe $(BUILD_DIR)/verify-bad-tlspage.log \
+	      $(SCHEMA_DIR)/pe.py $(SCHEMA_DIR)/pe.made $(SCHEMA_DIR)/pe.kept \
 	      $(OBJS) $(TEST_OBJS) $(TEST_BINS) $(DEPS)
 	@echo "clean: removed $(LISTING) $(REPORT) $(PATCHED) $(DETOURED) $(BUILD_DIR)/icache_bench $(OBJS) $(TEST_OBJS) $(TEST_BINS) $(DEPS)"
 	@# The wine prefix is a directory this build created, so it goes
@@ -2155,6 +2196,10 @@ help:
 	@echo '  all         (default) compile src/; runs nothing'
 	@echo '  check       the style gate -- what must pass before committing'
 	@echo '  style       indentation, whitespace and document checks'
+	@echo '  schema      tool/generated is what situc makes of tool/pe.situ'
+	@echo '  schema-write'
+	@echo '              regenerate it, after changing tool/pe.situ'
+	@echo '  check-image the PE header reader, on a header laid out by hand'
 	@echo '  verify      assemble every lowering rule; prove no VEX survives'
 	@echo '  check-f16c  software half-precision conversions, exhaustive h->f'
 	@echo '  check-f16c-exhaustive'

@@ -118,6 +118,7 @@ DESTINATION_IN_VVVV = frozenset("""
 
 sys.path.insert(0, str(__import__("pathlib").Path(__file__).parent))
 import lower			# noqa: E402  -- after the sys.path fix above
+import pe_image			# noqa: E402
 import resync			# noqa: E402
 
 
@@ -599,32 +600,14 @@ def function_ranges(path):
 	has 14,162 patchable sites in such functions. Those are left alone here.
 	Being 2.4% less effective is the right trade against being wrong.
 	"""
-	data = open(path, "rb").read(0x1000)
-	pe = struct.unpack_from("<I", data, 0x3C)[0]
-	base = struct.unpack_from("<Q", data, pe + 24 + 24)[0]
-	sections = struct.unpack_from("<H", data, pe + 6)[0]
-	opt_size = struct.unpack_from("<H", data, pe + 20)[0]
-	table = pe + 24 + opt_size
-	pdata = None
-	for i in range(sections):
-		off = table + i * 40
-		name = data[off:off + 8].rstrip(b"\0").decode("latin1")
-		_vsize, vaddr, rsize, raddr = struct.unpack_from("<IIII", data, off + 8)
-		if name == ".pdata":
-			pdata = (raddr, rsize)
-	if pdata is None:
+	with open(path, "rb") as image:
+		data = image.read()
+	if not any(pe_image.headers(data).directory(
+			pe_image.EXCEPTION_DIRECTORY)):
 		return None
-	raddr, rsize = pdata
-	blob = open(path, "rb")
-	blob.seek(raddr)
-	raw = blob.read(rsize)
-	ranges = []
-	for i in range(len(raw) // 12):
-		begin, end, _unwind = struct.unpack_from("<III", raw, i * 12)
-		if end > begin:
-			ranges.append((base + begin, base + end))
-	ranges.sort()
-	return ranges
+	base = pe_image.headers(data).image_base
+	return [(base + begin, base + end)
+	        for begin, end, _unwind in pe_image.functions(data)]
 
 
 def standard_entries(path):
@@ -635,32 +618,16 @@ def standard_entries(path):
 	convention: every volatile register destroyed. Finding 350.
 	"""
 	data = open(path, "rb").read()
-	pe = struct.unpack_from("<I", data, 0x3C)[0]
-	opt = pe + 24
-	base = struct.unpack_from("<Q", data, opt + 24)[0]
-	out = set()
-	entry = struct.unpack_from("<I", data, opt + 16)[0]
-	if entry:
-		out.add(base + entry)
-	rva, size = struct.unpack_from("<II", data, opt + 112)
-	if not rva or not size:
-		return out
-	sections = struct.unpack_from("<H", data, pe + 6)[0]
-	table = opt + struct.unpack_from("<H", data, pe + 20)[0]
-
-	def offset(at):
-		for i in range(sections):
-			vsize, va, rsize, raw = struct.unpack_from(
-				"<IIII", data, table + i * 40 + 8)
-			if va <= at < va + max(vsize, rsize):
-				return raw + at - va
-		return None
-	directory = offset(rva)
+	image = pe_image.headers(data)
+	base = image.image_base
+	out = {base + image.entry} if image.entry else set()
+	rva, size = image.directory(pe_image.EXPORT_DIRECTORY)
+	directory = pe_image.offset(data, rva) if rva and size else None
 	if directory is None:
 		return out
 	count, functions = struct.unpack_from("<I", data, directory + 20)[0], \
 		struct.unpack_from("<I", data, directory + 28)[0]
-	where = offset(functions)
+	where = pe_image.offset(data, functions)
 	if where is None:
 		return out
 	for i in range(count):
@@ -679,18 +646,10 @@ def covered_by(ranges, address, length):
 
 def text_mapping(path):
 	"""(virtual address, file offset, size) of .text."""
-	data = open(path, "rb").read(0x1000)
-	pe = struct.unpack_from("<I", data, 0x3C)[0]
-	sections = struct.unpack_from("<H", data, pe + 6)[0]
-	opt_size = struct.unpack_from("<H", data, pe + 20)[0]
-	base = struct.unpack_from("<Q", data, pe + 24 + 24)[0]
-	table = pe + 24 + opt_size
-	for i in range(sections):
-		off = table + i * 40
-		name = data[off:off + 8].rstrip(b"\0").decode("latin1")
-		vsize, vaddr, rsize, raddr = struct.unpack_from("<IIII", data, off + 8)
-		if name == ".text":
-			return base + vaddr, raddr, rsize
+	image = pe_image.headers_of(path)
+	text = image.section(b".text")
+	if text is not None:
+		return image.image_base + text.vaddr, text.raddr, text.rsize
 	raise SystemExit("no .text section")
 
 

@@ -66,6 +66,7 @@ import lower
 import isa_guard
 import outside
 import patch as inplace
+import pe_image
 import resync
 import scratch as scratch_finder
 import targets as target_set
@@ -3476,37 +3477,13 @@ def saved_xmm_map(binary):
 	"""
 	with open(binary, "rb") as image:
 		data = image.read()
-	pe = struct.unpack_from("<I", data, 0x3C)[0]
-	opt = pe + 24
-	magic = struct.unpack_from("<H", data, opt)[0]
-	dirs = opt + (112 if magic == 0x20B else 96)
-	at_rva, size = struct.unpack_from("<II", data, dirs + 3 * 8)
-	base = struct.unpack_from("<Q", data, opt + 24)[0] if magic == 0x20B \
-		else struct.unpack_from("<I", data, opt + 28)[0]
-	sections = struct.unpack_from("<H", data, pe + 6)[0]
-	table = opt + struct.unpack_from("<H", data, pe + 20)[0]
-
-	def offset_of(rva):
-		for i in range(sections):
-			entry = table + i * 40
-			va, virtual = struct.unpack_from("<II", data, entry + 12)
-			raw, pointer = struct.unpack_from("<II", data, entry + 16)
-			if va <= rva < va + max(virtual, raw):
-				return pointer + (rva - va)
-		return None
-
-	at = offset_of(at_rva)
+	base = pe_image.headers(data).image_base
 	out = {}
-	if at is None:
-		return out
-	for i in range(size // 12):
-		begin, end, unwind = struct.unpack_from("<III", data, at + i * 12)
-		if end <= begin:
+	for begin, _end, unwind in pe_image.functions(data):
+		off, info = pe_image.unwind_info(data, unwind)
+		if info is None:
 			continue
-		off = offset_of(unwind)
-		if off is None or off + 4 > len(data):
-			continue
-		count = data[off + 2]
+		count = info.code_count
 		codes, j, found = off + 4, 0, {}
 		while j < count and codes + j * 2 + 1 < len(data):
 			packed = data[codes + j * 2 + 1]
@@ -3558,10 +3535,7 @@ def home_space_map(binary, plain, ranges, blocked):
 	BELOW `rsp`, and `[rsp+0..31]` is at and above it.
 	"""
 	data = open(binary, "rb").read()
-	pe = struct.unpack_from("<I", data, 0x3C)[0]
-	base = struct.unpack_from("<Q", data, pe + 24 + 24)[0]
-	rva, size = struct.unpack_from("<II", data, pe + 24 + 112 + 3 * 8)
-	at = rva_to_offset(data, rva) if rva and size else None
+	base = pe_image.headers(data).image_base
 	fixed_frame = set()
 	# **A chained fragment lends nothing**, of either region. Its `.pdata`
 	# entry is a piece of a function MSVC split for unwinding, not a
@@ -3576,29 +3550,25 @@ def home_space_map(binary, plain, ranges, blocked):
 	# chained site falls back to the TLS spill instead. Finding 348.
 	chained = set()
 	unwind_at, prologue_end = {}, {}
-	if at is not None:
-		for i in range(size // 12):
-			begin, end, unwind = struct.unpack_from("<III", data, at + i * 12)
-			if end <= begin:
-				continue
-			off = rva_to_offset(data, unwind)
-			if off is None or off + 4 > len(data):
-				continue
-			unwind_at[base + begin] = (off, base)
-			prologue_end[base + begin] = base + begin + data[off + 1]
-			if data[off] >> 3 & 4:			# UNW_FLAG_CHAININFO
-				# The fragment and the function it continues: the primary
-				# entry covers only the first piece, so it is no more a
-				# whole function than the fragments are. The parent's
-				# RUNTIME_FUNCTION follows the codes, padded to an even
-				# count.
-				chained.add(base + begin)
-				parent = off + 4 + 2 * ((data[off + 2] + 1) & ~1)
-				if parent + 4 <= len(data):
-					chained.add(base + struct.unpack_from("<I", data,
-					                                      parent)[0])
-			elif not data[off + 3] & 0xF:		# no frame register
-				fixed_frame.add(base + begin)
+	for begin, _end, unwind in pe_image.functions(data):
+		off, info = pe_image.unwind_info(data, unwind)
+		if info is None:
+			continue
+		unwind_at[base + begin] = (off, base)
+		prologue_end[base + begin] = base + begin + info.prologue_size
+		if info.flags & UNW_FLAG_CHAININFO:
+			# The fragment and the function it continues: the primary
+			# entry covers only the first piece, so it is no more a
+			# whole function than the fragments are. The parent's
+			# RUNTIME_FUNCTION follows the codes, padded to an even
+			# count.
+			chained.add(base + begin)
+			parent = off + info.tail_offset
+			if parent + 4 <= len(data):
+				chained.add(base + struct.unpack_from("<I", data,
+				                                      parent)[0])
+		elif not info.frame_register:
+			fixed_frame.add(base + begin)
 	fixed_frame -= chained
 
 	starts = [start for start, _end in ranges]
@@ -12362,19 +12332,13 @@ def rva_table_entries(binary):
 	"""
 	with open(binary, "rb") as image:
 		data = image.read()
-	pe = struct.unpack_from("<I", data, 0x3C)[0]
-	count = struct.unpack_from("<H", data, pe + 6)[0]
-	optional = struct.unpack_from("<H", data, pe + 20)[0]
-	base = struct.unpack_from("<Q", data, pe + 24 + 24)[0]
-	rdata = text = None
-	for i in range(count):
-		at = pe + 24 + optional + 40 * i
-		name = data[at:at + 8].rstrip(b"\0")
-		vsize, rva, rsize, raw = struct.unpack_from("<IIII", data, at + 8)
-		if name == b".rdata":
-			rdata = (raw, min(vsize, rsize))
-		elif name == b".text":
-			text = (rva, rva + vsize)
+	image = pe_image.headers(data)
+	base, rdata, text = image.image_base, None, None
+	for section in image.sections:
+		if section.name == b".rdata":
+			rdata = (section.raddr, min(section.vsize, section.rsize))
+		elif section.name == b".text":
+			text = (section.vaddr, section.vaddr + section.vsize)
 	if rdata is None or text is None:
 		return set()
 	starts = {begin for begin, _end, _unwind in existing_pdata(data)}
@@ -12680,7 +12644,7 @@ def switch_targets(instructions, binary, starts):
 	arrives at, and the program jumps into the middle of a stub.
 	"""
 	data = open(binary, "rb").read()
-	sections, base, _opt = target_set.sections_of(data)
+	sections, base = target_set.sections_of(data)
 	# **`targets.sections_of` returns the virtual address ALREADY
 	# absolute** -- `base + vaddr` -- where `detour.sections_of` returns it
 	# relative. Adding the base a second time here put every span
@@ -14680,34 +14644,14 @@ UNWIND_FLAGS = 0x40000040
 
 
 def sections_of(data):
-	"""(vaddr, vsize, raddr, rsize) for every section, in table order.
-
-	The header stores VirtualSize BEFORE VirtualAddress, which is the
-	opposite of how they are useful and exactly the transposition that made
-	the first version of this read an empty function table.
-	"""
-	pe = struct.unpack_from("<I", data, 0x3C)[0]
-	count = struct.unpack_from("<H", data, pe + 6)[0]
-	opt_size = struct.unpack_from("<H", data, pe + 20)[0]
-	table = pe + 24 + opt_size
-	out = []
-	for i in range(count):
-		vsize, vaddr, rsize, raddr = struct.unpack_from("<IIII", data,
-		                                               table + i * 40 + 8)
-		out.append((vaddr, vsize, raddr, rsize))
-	return out
+	"""(vaddr, vsize, raddr, rsize) for every section, in table order."""
+	return [section[1:5] for section in pe_image.headers(data).sections]
 
 
 def section_named(data, name):
 	"""(vaddr, vsize, raddr, rsize) for a section, by name, or None."""
-	pe = struct.unpack_from("<I", data, 0x3C)[0]
-	count = struct.unpack_from("<H", data, pe + 6)[0]
-	table = pe + 24 + struct.unpack_from("<H", data, pe + 20)[0]
-	for i in range(count):
-		off = table + i * 40
-		if data[off:off + 8].rstrip(b"\0") == name.rstrip(b"\0"):
-			return sections_of(data)[i]
-	return None
+	section = pe_image.headers(data).section(name)
+	return None if section is None else section[1:5]
 
 
 # A section the loader maps without IMAGE_SCN_MEM_WRITE cannot change under
@@ -14727,20 +14671,14 @@ def readonly_ranges(data):
 	the flag and so does this -- a binary that puts its constants somewhere
 	else is not a case to guess at.
 	"""
-	pe = struct.unpack_from("<I", data, 0x3C)[0]
-	count = struct.unpack_from("<H", data, pe + 6)[0]
-	opt = pe + 24
-	base = struct.unpack_from("<Q", data, opt + 24)[0]
-	table = opt + struct.unpack_from("<H", data, pe + 20)[0]
+	image = pe_image.headers(data)
 	out = []
-	for i in range(count):
-		off = table + i * 40
-		vsize, vaddr, rsize, _raddr = struct.unpack_from("<IIII", data,
-		                                                off + 8)
-		flags = struct.unpack_from("<I", data, off + 36)[0]
-		if flags & (SECTION_WRITABLE | SECTION_UNINITIALISED) or not rsize:
+	for section in image.sections:
+		if section.flags & (SECTION_WRITABLE | SECTION_UNINITIALISED) \
+				or not section.rsize:
 			continue
-		out.append((base + vaddr, base + vaddr + (vsize or rsize)))
+		start = image.image_base + section.vaddr
+		out.append((start, start + (section.vsize or section.rsize)))
 	return sorted(out)
 
 
@@ -14751,11 +14689,7 @@ def inside_readonly(ranges, start, size):
 
 def rva_to_offset(data, rva):
 	"""Where an RVA's bytes live in the file, or None if nowhere."""
-	for vaddr, vsize, raddr, rsize in sections_of(data):
-		if raddr and vaddr <= rva < vaddr + max(vsize, rsize):
-			at = raddr + (rva - vaddr)
-			return at if at < len(data) else None
-	return None
+	return pe_image.offset(data, rva)
 
 
 def existing_pdata(data):
@@ -14764,19 +14698,7 @@ def existing_pdata(data):
 	Read through the exception directory rather than by section name,
 	because that is what the loader reads and what this replaces.
 	"""
-	pe = struct.unpack_from("<I", data, 0x3C)[0]
-	rva, size = struct.unpack_from("<II", data,
-	                               pe + 24 + 112 + EXCEPTION_DIRECTORY * 8)
-	at = rva_to_offset(data, rva) if rva and size else None
-	if at is None:
-		return []
-	out = []
-	for i in range(size // 12):
-		begin, end, unwind = struct.unpack_from("<III", data, at + i * 12)
-		if end > begin:
-			out.append((begin, end, unwind))
-	out.sort()
-	return out
+	return pe_image.functions(data)
 
 
 def write_unsigned(value):
@@ -14844,8 +14766,7 @@ def eh_segments(data, stubs, existing, at_rva):
 	"""
 	slot = iat_rva(data, "__CxxFrameHandler4")
 	starts = [begin for begin, _e, _u in existing]
-	pe = struct.unpack_from("<I", data, 0x3C)[0]
-	image_base = struct.unpack_from("<Q", data, pe + 24 + 24)[0]
+	image_base = pe_image.headers(data).image_base
 	counts = Counter()
 	owners = defaultdict(list)
 	for stub_rva, stub_end, site_rva, stub_address in stubs:
@@ -14853,14 +14774,14 @@ def eh_segments(data, stubs, existing, at_rva):
 		if position < 0 or site_rva >= existing[position][1]:
 			continue
 		primary = existing[position]
-		at = rva_to_offset(data, primary[2])
-		flags = data[at] >> 3
+		at, unwind = pe_image.unwind_info(data, primary[2])
+		flags = unwind.flags
 		if not flags & 3:
 			continue
 		if flags & UNW_FLAG_CHAININFO:
 			counts["stubs in a chained fragment of a handled function"] += 1
 			continue
-		after = at + 4 + ((data[at + 2] + 1) & ~1) * 2
+		after = at + unwind.tail_offset
 		handler = struct.unpack_from("<I", data, after)[0]
 		thunk = rva_to_offset(data, handler)
 		if slot is None or thunk is None \
@@ -14873,8 +14794,8 @@ def eh_segments(data, stubs, existing, at_rva):
 	blob, replace = bytearray(), {}
 	for primary, held in sorted(owners.items()):
 		begin = primary[0]
-		at = rva_to_offset(data, primary[2])
-		codes_end = at + 4 + ((data[at + 2] + 1) & ~1) * 2
+		at, unwind = pe_image.unwind_info(data, primary[2])
+		codes_end = at + unwind.tail_offset
 		info = struct.unpack_from("<I", data, codes_end + 4)[0]
 		here = rva_to_offset(data, info)
 		header, field = data[here], here + 1
@@ -15034,31 +14955,21 @@ def header_problems(data):
 	before a loader does.
 	"""
 	out = []
-	pe = struct.unpack_from("<I", data, 0x3C)[0]
-	count = struct.unpack_from("<H", data, pe + 6)[0]
-	opt_size = struct.unpack_from("<H", data, pe + 20)[0]
-	opt = pe + 24
-	alignment = struct.unpack_from("<I", data, opt + 32)[0]
-	file_alignment = struct.unpack_from("<I", data, opt + 36)[0]
-	image_size = struct.unpack_from("<I", data, opt + 56)[0]
-	headers_size = struct.unpack_from("<I", data, opt + 60)[0]
-	entry = struct.unpack_from("<I", data, opt + 16)[0]
-	table = opt + opt_size
-	if table + count * 40 > headers_size:
+	image = pe_image.headers(data)
+	if image.table_end > image.headers_size:
 		out.append(f"the section table ends past SizeOfHeaders "
-		           f"({table + count * 40:#x} > {headers_size:#x})")
+		           f"({image.table_end:#x} > {image.headers_size:#x})")
 
 	sections, highest = [], 0
-	for i in range(count):
-		off = table + i * 40
-		name = data[off:off + 8].rstrip(b"\0").decode("latin-1", "replace")
-		vsize, vaddr, rsize, raddr = struct.unpack_from("<IIII", data, off + 8)
+	for section in image.sections:
+		name = section.name.decode("latin-1", "replace")
+		vaddr, vsize, raddr, rsize = section[1:5]
 		sections.append((vaddr, vsize, raddr, rsize, name))
 		if raddr and raddr + rsize > len(data):
 			out.append(f"{name}: raw data runs past the end of the file")
-		if vaddr % alignment:
+		if vaddr % image.section_alignment:
 			out.append(f"{name}: virtual address is not section-aligned")
-		if raddr % file_alignment:
+		if raddr % image.file_alignment:
 			out.append(f"{name}: raw pointer is not file-aligned")
 		highest = max(highest, vaddr + vsize)
 
@@ -15069,19 +14980,18 @@ def header_problems(data):
 	                                                              ordered[1:]):
 		if va + vs > nva:
 			out.append(f"{name} overlaps {nxt} in virtual space")
-	if image_size < highest:
-		out.append(f"SizeOfImage {image_size:#x} does not cover the highest "
+	if image.image_size < highest:
+		out.append(f"SizeOfImage {image.image_size:#x} does not cover the highest "
 		           f"section end {highest:#x}")
 
 	def inside(rva):
 		return any(va <= rva < va + max(vs, rs)
 		           for va, vs, _r, rs, _n in sections)
 
-	if entry and not inside(entry):
+	if image.entry and not inside(image.entry):
 		out.append("the entry point is not inside any section")
-	for i in range(struct.unpack_from("<I", data, opt + 108)[0]):
-		rva, size = struct.unpack_from("<II", data, opt + 112 + i * 8)
-		if i == 4:
+	for i, (rva, size) in enumerate(image.directories):
+		if i == SECURITY_DIRECTORY:
 			# **The certificate table is addressed by file offset**, the
 			# one directory that is, and lies past every section's raw
 			# data where it is not mapped at all. coreclr.dll carries one,
@@ -15099,11 +15009,9 @@ def header_problems(data):
 
 def next_section_rva(data):
 	"""Where `add_section` would put the next one."""
-	alignment = struct.unpack_from(
-		"<I", data, struct.unpack_from("<I", data, 0x3C)[0] + 24 + 32)[0]
-	highest = 0
-	for vaddr, vsize, _raddr, _rsize in sections_of(data):
-		highest = max(highest, vaddr + vsize)
+	image = pe_image.headers(data)
+	alignment = image.section_alignment
+	highest = max(s.vaddr + s.vsize for s in image.sections)
 	return (highest + alignment - 1) // alignment * alignment
 
 
@@ -15123,20 +15031,13 @@ def tls_directory(data):
 	A binary with no TLS directory has no index for the loader to write and
 	nowhere to put a slot, and `--spill=tls` is simply unavailable there.
 	"""
-	pe = struct.unpack_from("<I", data, 0x3C)[0]
-	opt = pe + 24
-	count = struct.unpack_from("<I", data, opt + 108)[0]
-	if count <= TLS_DIRECTORY:
-		return None
-	rva, size = struct.unpack_from("<II", data,
-	                               opt + 112 + TLS_DIRECTORY * 8)
+	rva, size = pe_image.headers(data).directory(TLS_DIRECTORY)
 	if not rva or size < struct.calcsize(TLS_FIELDS):
 		return None
-	for vaddr, vsize, raddr, _rsize in sections_of(data):
-		if vaddr <= rva < vaddr + vsize:
-			offset = raddr + (rva - vaddr)
-			return offset, struct.unpack_from(TLS_FIELDS, data, offset)
-	return None
+	offset = rva_to_offset(data, rva)
+	if offset is None:
+		return None
+	return offset, struct.unpack_from(TLS_FIELDS, data, offset)
 
 
 def tls_directory_span(data):
@@ -15150,15 +15051,11 @@ def tls_directory_span(data):
 	instructions vanish. Two of the 35 PE fixtures put their TLS directory
 	in `.text` and both failed on it. Finding 196.
 	"""
-	pe = struct.unpack_from("<I", data, 0x3C)[0]
-	opt = pe + 24
-	count = struct.unpack_from("<I", data, opt + 108)[0]
-	if count <= TLS_DIRECTORY:
-		return None
-	rva, size = struct.unpack_from("<II", data, opt + 112 + TLS_DIRECTORY * 8)
+	image = pe_image.headers(data)
+	rva, size = image.directory(TLS_DIRECTORY)
 	if not rva or size < struct.calcsize(TLS_FIELDS):
 		return None
-	base = struct.unpack_from("<Q", data, opt + 24)[0]
+	base = image.image_base
 	return base + rva, base + rva + struct.calcsize(TLS_FIELDS)
 
 
@@ -15250,12 +15147,7 @@ def tls_synthetic(data):
 
 def base_relocations(data):
 	"""The image's base relocation table, as bytes, or None if it has none."""
-	pe = struct.unpack_from("<I", data, 0x3C)[0]
-	opt = pe + 24
-	if struct.unpack_from("<I", data, opt + 108)[0] <= BASERELOC_DIRECTORY:
-		return None
-	rva, size = struct.unpack_from("<II", data,
-	                               opt + 112 + BASERELOC_DIRECTORY * 8)
+	rva, size = pe_image.headers(data).directory(BASERELOC_DIRECTORY)
 	if not rva or not size:
 		return None
 	at = rva_to_offset(data, rva)
@@ -15275,8 +15167,7 @@ def tls_page(data, callback=0):
 	relocation is a no-op entry until something is installed there, so
 	the stub section's address is fixed before the callback is known.
 	"""
-	pe = struct.unpack_from("<I", data, 0x3C)[0]
-	base = struct.unpack_from("<Q", data, pe + 24 + 24)[0]
+	base = pe_image.headers(data).image_base
 	page = sections_end_of(data) - base
 	va = base + page
 	out = bytearray(struct.pack(TLS_FIELDS, va + TLS_RELOCS_AT,
@@ -15304,11 +15195,9 @@ def tls_page_relocated(data):
 	Read from the image's base relocation directory, which `apply` points
 	into the page: the block this rewrite added is the last one in it.
 	"""
-	pe = struct.unpack_from("<I", data, 0x3C)[0]
-	opt = pe + 24
-	rva, size = struct.unpack_from("<II", data,
-	                               opt + 112 + BASERELOC_DIRECTORY * 8)
-	tls_rva = struct.unpack_from("<I", data, opt + 112 + TLS_DIRECTORY * 8)[0]
+	image = pe_image.headers(data)
+	rva, size = image.directory(BASERELOC_DIRECTORY)
+	tls_rva, _size = image.directory(TLS_DIRECTORY)
 	if not size or rva != tls_rva + TLS_RELOCS_AT:
 		return 0
 	return TLS_RELOCS_AT + size
@@ -15384,60 +15273,50 @@ def grown_headers(data):
 	new offsets against their old ones, and a difference refuses rather
 	than writes.
 	"""
-	pe = struct.unpack_from("<I", data, 0x3C)[0]
-	count = struct.unpack_from("<H", data, pe + 6)[0]
-	opt = pe + 24
-	table = opt + struct.unpack_from("<H", data, pe + 20)[0]
-	file_alignment = struct.unpack_from("<I", data, opt + 36)[0]
-	headers = struct.unpack_from("<I", data, opt + 60)[0]
-	want = table + (count + SECTIONS_ADDED) * 40
+	image = pe_image.headers(data)
+	headers = image.headers_size
+	want = image.table_end + SECTIONS_ADDED * pe_image.SECTION_ENTRY
 	if want <= headers:
 		return None
+	file_alignment = image.file_alignment
 	grown = (want + file_alignment - 1) // file_alignment * file_alignment
-	sections = [struct.unpack_from("<IIII", data, table + i * 40 + 8)
-	            for i in range(count)]
-	lowest_va = min(va for _vs, va, _rs, _ra in sections)
+	sections = image.sections
+	lowest_va = min(section.vaddr for section in sections)
 	if grown > lowest_va:
 		raise SystemExit(f"the header would need {grown:#x} bytes and the "
 		                 f"first section is mapped at {lowest_va:#x}")
-	if any(raddr and raddr < headers for _v, _a, _r, raddr in sections):
+	if any(s.raddr and s.raddr < headers for s in sections):
 		raise SystemExit("a section's raw data lies inside the header")
 	shift = grown - headers
 	out = bytearray(data[:headers]) + bytearray(shift) \
 		+ bytearray(data[headers:])
-	struct.pack_into("<I", out, opt + 60, grown)
-
-	def moved(at):
-		value = struct.unpack_from("<I", out, at)[0]
-		if value:
-			struct.pack_into("<I", out, at, value + shift)
-
-	for i in range(count):
-		for field in (20, 24, 28):	# raw data, relocations, line numbers
-			moved(table + i * 40 + field)
-	moved(pe + 12)				# PointerToSymbolTable
-	directories = struct.unpack_from("<I", data, opt + 108)[0]
-	pieces = [(raddr, raddr + rsize) for _v, _a, rsize, raddr in sections
-	          if raddr and rsize]
+	header = pe_image.edit(out)
+	header.optional_view.headers_size = grown
+	if header.symbols_at:
+		header.symbols_at += shift
+	for i in range(header.section_count):
+		entry = header.sections(i)
+		for field in ("raw_at", "relocations_at", "lines_at"):
+			if getattr(entry, field):
+				setattr(entry, field, getattr(entry, field) + shift)
+	pieces = [(s.raddr, s.raddr + s.rsize) for s in sections
+	          if s.raddr and s.rsize]
 	restore = []
-	if directories > SECURITY_DIRECTORY:
-		where = opt + 112 + SECURITY_DIRECTORY * 8
-		offset, size = struct.unpack_from("<II", data, where)
-		if offset and size:
-			moved(where)
-			pieces.append((offset, offset + size))
-	if directories > DEBUG_DIRECTORY:
-		rva, size = struct.unpack_from("<II", data,
-		                               opt + 112 + DEBUG_DIRECTORY * 8)
-		first = rva_to_offset(bytes(out), rva) if rva and size else None
-		for k in range(size // 28 if first is not None else 0):
-			raw_at = first + k * 28 + 24
-			was = struct.unpack_from("<I", data, raw_at - shift)[0]
-			length = struct.unpack_from("<I", data, raw_at - shift - 8)[0]
-			moved(raw_at)
-			restore.append((raw_at, was))
-			if was and length:
-				pieces.append((was, was + length))
+	offset, size = image.directory(SECURITY_DIRECTORY)
+	if offset and size:
+		pe_image.set_directory(out, SECURITY_DIRECTORY, offset + shift, size)
+		pieces.append((offset, offset + size))
+	rva, size = image.directory(DEBUG_DIRECTORY)
+	first = rva_to_offset(out, rva) if rva and size else None
+	for k in range(size // 28 if first is not None else 0):
+		raw_at = first + k * 28 + 24
+		was = struct.unpack_from("<I", data, raw_at - shift)[0]
+		length = struct.unpack_from("<I", data, raw_at - shift - 8)[0]
+		if was:
+			struct.pack_into("<I", out, raw_at, was + shift)
+		restore.append((raw_at, was))
+		if was and length:
+			pieces.append((was, was + length))
 	# The debug entries' own pointers are the one change inside a section,
 	# so the comparison puts them back first: an identity, not a skip.
 	check = bytearray(out)
@@ -15472,35 +15351,23 @@ def grown_input(path):
 	copy = os.path.join(GROWN.name, os.path.basename(path))
 	with open(copy, "wb") as out:
 		out.write(grown)
-	pe = struct.unpack_from("<I", data, 0x3C)[0]
 	print(f"detour.py: {os.path.basename(path)}'s header has no room for "
 	      f"{SECTIONS_ADDED} more sections, so it grows from "
-	      f"{struct.unpack_from('<I', data, pe + 24 + 60)[0]:#x} to "
-	      f"{struct.unpack_from('<I', grown, pe + 24 + 60)[0]:#x} bytes, "
+	      f"{pe_image.headers(data).headers_size:#x} to "
+	      f"{pe_image.headers(grown).headers_size:#x} bytes, "
 	      f"every section's raw bytes moved intact")
 	return copy
 
 
 def add_section(data, name, payload, flags):
 	"""Append a section to a PE image. Returns (new image, virtual address)."""
-	pe = struct.unpack_from("<I", data, 0x3C)[0]
-	sections = struct.unpack_from("<H", data, pe + 6)[0]
-	opt_size = struct.unpack_from("<H", data, pe + 20)[0]
-	opt = pe + 24
-	alignment = struct.unpack_from("<I", data, opt + 32)[0]
-	file_alignment = struct.unpack_from("<I", data, opt + 36)[0]
-	headers_size = struct.unpack_from("<I", data, opt + 60)[0]
-	table = opt + opt_size
-	end_of_table = table + sections * 40
-	if end_of_table + 40 > headers_size:
+	was = pe_image.headers(data)
+	alignment, file_alignment = was.section_alignment, was.file_alignment
+	if was.table_end + pe_image.SECTION_ENTRY > was.headers_size:
 		raise SystemExit("no room in the header for another section entry")
 
-	highest_va = highest_raw = 0
-	for i in range(sections):
-		off = table + i * 40
-		vsize, vaddr, rsize, raddr = struct.unpack_from("<IIII", data, off + 8)
-		highest_va = max(highest_va, vaddr + vsize)
-		highest_raw = max(highest_raw, raddr + rsize)
+	highest_va = max(s.vaddr + s.vsize for s in was.sections)
+	highest_raw = max(s.raddr + s.rsize for s in was.sections)
 
 	def align(value, to):
 		return (value + to - 1) // to * to
@@ -15516,24 +15383,23 @@ def add_section(data, name, payload, flags):
 	# the appended sections put it inside `.avxsse` and `header_problems`
 	# read code as a certificate table. A real one lies inside the file and
 	# everything appended goes after it. Finding 388.
-	if struct.unpack_from("<I", data, opt + 108)[0] > SECURITY_DIRECTORY:
-		where = opt + 112 + SECURITY_DIRECTORY * 8
-		offset, size = struct.unpack_from("<II", data, where)
-		if offset and size and offset + size > len(data):
-			struct.pack_into("<II", image, where, 0, 0)
+	offset, size = was.directory(SECURITY_DIRECTORY)
+	if offset and size and offset + size > len(data):
+		pe_image.set_directory(image, SECURITY_DIRECTORY, 0, 0)
 	image.extend(b"\0" * (raddr - len(image)))
 	image.extend(raw)
 
-	struct.pack_into("<8s", image, end_of_table, name)
-	struct.pack_into("<IIII", image, end_of_table + 8,
-	                 len(payload), vaddr, len(raw), raddr)
-	# PointerToRelocations, PointerToLinenumbers, NumberOfRelocations,
-	# NumberOfLinenumbers, Characteristics. The entry is 40 bytes and
-	# Characteristics is the last four: one field too many here writes it
-	# past the end and leaves the section unmarked as code.
-	struct.pack_into("<IIHHI", image, end_of_table + 24, 0, 0, 0, 0, flags)
-	struct.pack_into("<H", image, pe + 6, sections + 1)
-	struct.pack_into("<I", image, opt + 56, align(vaddr + len(payload), alignment))
+	# Cleared first, since only five of the entry's fields are written below.
+	image[was.table_end:was.table_end + pe_image.SECTION_ENTRY] = \
+		bytes(pe_image.SECTION_ENTRY)
+	header = pe_image.edit(image)
+	header.optional_view.image_size = align(vaddr + len(payload), alignment)
+	header.section_count += 1
+	entry = pe_image.edit(image).sections(len(was.sections))
+	entry.name[:] = name.ljust(8, b"\0")
+	entry.virtual_size, entry.virtual_address = len(payload), vaddr
+	entry.raw_size, entry.raw_at = len(raw), raddr
+	entry.characteristics = flags
 	return bytes(image), vaddr
 
 
@@ -18624,11 +18490,9 @@ def sabotage(patched, output, kind):
 		# Finding 46 measured what their absence costs -- an exception
 		# raised in a stub is never dispatched at all -- and until now
 		# nothing had watched any of them fail. Finding 235.
-		pe = struct.unpack_from("<I", bytes(data), 0x3C)[0]
-		where = pe + 24 + 112 + EXCEPTION_DIRECTORY * 8
-		rva, size = struct.unpack_from("<II", bytes(data), where)
+		rva, size = pe_image.headers(data).directory(EXCEPTION_DIRECTORY)
 		if kind == "notable":
-			struct.pack_into("<II", data, where, 0, 0)
+			pe_image.set_directory(data, EXCEPTION_DIRECTORY, 0, 0)
 		elif kind == "nostub":
 			found = section_named(bytes(data), SECTION_NAME)
 			if found is None:
@@ -18696,9 +18560,7 @@ def sabotage(patched, output, kind):
 		# **The index the loader writes, moved eight bytes.** The page is
 		# rebuilt from the original by `verify` and compared whole, so any
 		# field will do; this one is the address every block stands on.
-		pe = struct.unpack_from("<I", bytes(data), 0x3C)[0]
-		rva = struct.unpack_from("<I", bytes(data),
-		                         pe + 24 + 112 + TLS_DIRECTORY * 8)[0]
+		rva, _size = pe_image.headers(data).directory(TLS_DIRECTORY)
 		at = rva_to_offset(bytes(data), rva) if rva else None
 		if at is None or section_named(bytes(data), TLS_NAME) is None:
 			print("detour.py: no TLS page of the rewrite's to sabotage",
@@ -18739,8 +18601,7 @@ def sabotage(patched, output, kind):
 			      file=sys.stderr)
 			return 2
 		vaddr, _vs, raw, _rs = found
-		pe = struct.unpack_from("<I", bytes(data), 0x3C)[0]
-		base = struct.unpack_from("<Q", bytes(data), pe + 24 + 24)[0]
+		base = pe_image.headers(data).image_base
 		at = raw + spot[0] - base - vaddr
 		data[at:at + spot[1]] = b"\xe8\0\0\0\0" + b"\x90" * (spot[1] - 5)
 	# **A sabotage that did not apply and a check that cannot fail are
@@ -19524,8 +19385,7 @@ def index_payload(data, blob, stub_base):
 	if found is None:
 		raise SystemExit("apply: --index-const needs a TLS directory")
 	_at, fields = found
-	pe = struct.unpack_from("<I", data, 0x3C)[0]
-	image_base = struct.unpack_from("<Q", data, pe + 24 + 24)[0]
+	image_base = pe_image.headers(data).image_base
 	slot = rva_to_offset(data, fields[3] - image_base)
 	if slot is None:
 		raise SystemExit("apply: the TLS callback array is in no section")
@@ -19649,8 +19509,8 @@ def iat_rva(data, name):
 	function the callback wants is imported by this image; a name that
 	is not is refused rather than worked around. Finding 297.
 	"""
-	pe = struct.unpack_from("<I", data, 0x3C)[0]
-	rva, _size = struct.unpack_from("<II", data, pe + 24 + 112 + 8)
+	rva, _size = pe_image.headers(data).directory(
+		pe_image.IMPORT_DIRECTORY)
 	if not rva:
 		return None			# no import directory at all
 	start = rva_to_offset(data, rva)
@@ -19911,8 +19771,7 @@ def stub_base_of(data):
 	and past the TLS page when the rewrite adds one."""
 	base = sections_end_of(data)
 	if tls_synthetic(data):
-		alignment = struct.unpack_from(
-			"<I", data, struct.unpack_from("<I", data, 0x3C)[0] + 24 + 32)[0]
+		alignment = pe_image.headers(data).section_alignment
 		size = len(tls_page(data)[0])
 		base += (size + alignment - 1) // alignment * alignment
 	return base
@@ -19920,19 +19779,7 @@ def stub_base_of(data):
 
 def sections_end_of(data):
 	"""The address past every section, rounded to the section alignment."""
-	pe = struct.unpack_from("<I", data, 0x3C)[0]
-	opt = pe + 24
-	alignment = struct.unpack_from("<I", data, opt + 32)[0]
-	sections = struct.unpack_from("<H", data, pe + 6)[0]
-	opt_size = struct.unpack_from("<H", data, pe + 20)[0]
-	table = opt + opt_size
-	highest = 0
-	for i in range(sections):
-		off = table + i * 40
-		vsize, va, _rsize, _raddr = struct.unpack_from("<IIII", data, off + 8)
-		highest = max(highest, va + vsize)
-	image_base = struct.unpack_from("<Q", data, opt + 24)[0]
-	return image_base + (highest + alignment - 1) // alignment * alignment
+	return pe_image.headers(data).image_base + next_section_rva(data)
 
 
 # How many passengers one rescue may chain. Each seat lengthens the window
@@ -20790,8 +20637,7 @@ def apply_all(binary, listing, output):
 	# after it, so neither can be written until the stub bytes are final
 	# and the section's base is known. Finding 293.
 	staged = bytes(data)
-	pe = struct.unpack_from("<I", staged, 0x3C)[0]
-	image_base = struct.unpack_from("<Q", staged, pe + 24 + 24)[0]
+	image_base = pe_image.headers(staged).image_base
 	# **The TLS page first**, where `stub_base_of` reserved it, and the two
 	# data directories pointed at it. Finding 386.
 	tls_page_rva = None
@@ -20800,13 +20646,12 @@ def apply_all(binary, listing, output):
 		staged, tls_page_rva = add_section(staged, TLS_NAME, page,
 		                                   TLS_SECTION_FLAGS)
 		staged = bytearray(staged)
-		directories = pe + 24 + 112
-		struct.pack_into("<II", staged, directories + TLS_DIRECTORY * 8,
-		                 tls_page_rva, struct.calcsize(TLS_FIELDS))
+		pe_image.set_directory(staged, TLS_DIRECTORY, tls_page_rva,
+		                       struct.calcsize(TLS_FIELDS))
 		if relocations:
-			struct.pack_into("<II", staged,
-			                 directories + BASERELOC_DIRECTORY * 8,
-			                 tls_page_rva + TLS_RELOCS_AT, relocations)
+			pe_image.set_directory(staged, BASERELOC_DIRECTORY,
+			                       tls_page_rva + TLS_RELOCS_AT,
+			                       relocations)
 		staged = bytes(staged)
 		print(f"apply: the image has no TLS directory, so it gets one: "
 		      f"{TLS_NAME.decode().rstrip(chr(0))} at "
@@ -20912,9 +20757,7 @@ def apply_all(binary, listing, output):
 	if INDEX_CONST and index_placeholders(blob):
 		global INDEX_CONST_CALLBACK
 		payload, code_off, slot, was = index_payload(image, blob, stub_base)
-		base = struct.unpack_from("<Q", bytes(image),
-		                          struct.unpack_from("<I", bytes(image),
-		                                             0x3C)[0] + 24 + 24)[0]
+		base = pe_image.headers(image).image_base
 		# **An empty callback array gets an array of its own.** Writing
 		# the callback over its terminator left the next eight bytes as
 		# the loader's next callback, and left an absolute address the
@@ -20937,14 +20780,13 @@ def apply_all(binary, listing, output):
 		if redirect is not None:
 			assert index_va == index_rva, "index section moved"
 			array_off, relocations, relocation_off = redirect
-			pe_i = struct.unpack_from("<I", bytes(image), 0x3C)[0]
 			directory = tls_directory(bytes(image))[0]
 			struct.pack_into("<Q", image, directory + 24,
 			                 base + index_va + array_off)
 			if relocations:
-				struct.pack_into(
-					"<II", image, pe_i + 24 + 112 + BASERELOC_DIRECTORY * 8,
-					index_va + relocation_off, relocations)
+				pe_image.set_directory(image, BASERELOC_DIRECTORY,
+				                       index_va + relocation_off,
+				                       relocations)
 		else:
 			struct.pack_into("<Q", image, slot, base + index_va + code_off)
 		if tls_page_rva is not None and tls_page_relocated(bytes(image)):
@@ -20962,9 +20804,7 @@ def apply_all(binary, listing, output):
 		      f"callback array's first slot was 0x{was:x}")
 	assert got == pdata_rva, "function table moved"
 	image = bytearray(image)
-	pe = struct.unpack_from("<I", bytes(image), 0x3C)[0]
-	struct.pack_into("<II", image, pe + 24 + 112 + EXCEPTION_DIRECTORY * 8,
-	                 pdata_rva, len(pdata))
+	pe_image.set_directory(image, EXCEPTION_DIRECTORY, pdata_rva, len(pdata))
 
 	# **The slot has to be asked for or it is not there.** Raising
 	# `SizeOfZeroFill` is what makes the loader hand every thread the bytes
@@ -21330,14 +21170,7 @@ def verify(original, patched, listing=None):
 	# every stub address must fall inside an entry. Finding 46 measured what
 	# the absence of this costs: an exception raised in a stub is never
 	# dispatched at all.
-	pe = struct.unpack_from("<I", b, 0x3C)[0]
-	rva, size = struct.unpack_from("<II", b,
-	                               pe + 24 + 112 + EXCEPTION_DIRECTORY * 8)
-	at = rva_to_offset(b, rva) if rva and size else None
-	table = []
-	if at is not None:
-		for i in range(size // 12):
-			table.append(struct.unpack_from("<III", b, at + i * 12))
+	table = pe_image.function_table(b)
 	stubs = section_named(b, SECTION_NAME)
 	if not table:
 		print("verify: FAILED -- no function table", file=sys.stderr)
@@ -21422,9 +21255,7 @@ def verify(original, patched, listing=None):
 			# array is a list of function pointers the loader calls.
 			# Finding 294.
 			if ok and INDEX_CONST:
-				pe_a = struct.unpack_from("<I", bytes(a), 0x3C)[0]
-				base_a = struct.unpack_from("<Q", bytes(a),
-				                            pe_a + 24 + 24)[0]
+				base_a = pe_image.headers(a).image_base
 				slot = rva_to_offset(bytes(a), found[1][3] - base_a)
 				spot = None if slot is None else slot - (raddr + size)
 				if spot is None or not (0 <= spot and
@@ -21480,11 +21311,10 @@ def verify(original, patched, listing=None):
 	# from the image and everything else -- four addresses, the index, the
 	# copied relocations and the block for this page -- must be equal.
 	# Finding 386.
-	pe_b = struct.unpack_from("<I", bytes(b), 0x3C)[0]
-	tls_b = struct.unpack_from("<II", bytes(b),
-	                           pe_b + 24 + 112 + TLS_DIRECTORY * 8)
+	image_b = pe_image.headers(b)
+	tls_b = image_b.directory(TLS_DIRECTORY)
 	if tls_directory(bytes(a)) is None and tls_b[0]:
-		base_a = struct.unpack_from("<Q", bytes(a), pe_b + 24 + 24)[0]
+		base_a = pe_image.headers(a).image_base
 		at = rva_to_offset(bytes(b), tls_b[0])
 		why = None
 		if not tls_synthetic(bytes(a)):
@@ -21497,8 +21327,7 @@ def verify(original, patched, listing=None):
 			want, relocations = tls_page(bytes(a), callback)
 			want = bytearray(want)
 			want[32:36] = b[at + 32:at + 36]
-			reloc_b = struct.unpack_from(
-				"<II", bytes(b), pe_b + 24 + 112 + BASERELOC_DIRECTORY * 8)
+			reloc_b = image_b.directory(BASERELOC_DIRECTORY)
 			if bytes(b[at:at + len(want)]) != bytes(want):
 				why = "its bytes are not the page this rewrite builds"
 			elif relocations and reloc_b != (tls_b[0] + TLS_RELOCS_AT,
@@ -21520,8 +21349,7 @@ def verify(original, patched, listing=None):
 	old_relocations = base_relocations(bytes(a))
 	new_relocations = base_relocations(bytes(b))
 	if new_relocations != old_relocations:
-		end_a = sections_end_of(bytes(a)) - struct.unpack_from(
-			"<Q", bytes(a), pe_b + 24 + 24)[0]
+		end_a = sections_end_of(bytes(a)) - pe_image.headers(a).image_base
 		why = None
 		if old_relocations is None or new_relocations is None \
 				or not new_relocations.startswith(old_relocations):
@@ -21762,8 +21590,6 @@ def verify(original, patched, listing=None):
 		raw = open(original, "rb").read()
 		found = tls_directory(raw)
 		if found is not None:
-			pe_raw = struct.unpack_from("<I", raw, 0x3C)[0]
-			base_raw = struct.unpack_from("<Q", raw, pe_raw + 24 + 24)[0]
 			low = found[1][3]
 			inside_cb = {a for a in unexplained if low <= a < low + 8}
 			if inside_cb:
@@ -22136,7 +21962,7 @@ def verify(original, patched, listing=None):
 	# told the unwinder its frame was sixteen bytes deeper than it was, and
 	# an exception through the call never arrived. 18 calls in f380 were
 	# that. Finding 381.
-	image_base = struct.unpack_from("<Q", b, pe + 24 + 24)[0]
+	image_base = pe_image.headers(b).image_base
 	stub_records = []
 	if stubs is not None:
 		stub_records = [entry for entry in table
@@ -22254,7 +22080,7 @@ def verify(original, patched, listing=None):
 	# `stub_gpr_problems`: every other check in this file is blind to a
 	# general-purpose register, and Finding 264 shipped through all of them.
 	if stubs is not None and placed:
-		where = struct.unpack_from("<Q", b, pe + 24 + 24)[0] + stubs[0]
+		where = pe_image.headers(b).image_base + stubs[0]
 		loose = stub_gpr_problems(done.stdout, placed, home, where,
 		                          stubs[1], instructions, gaps_run)
 		if loose:
