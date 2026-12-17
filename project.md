@@ -7,10 +7,9 @@ Static rewriting of x86-64 PE binaries built with a whole-program `/arch:AVX` or
 
 **Left off (2026-12-17):** Findings 390 to 399: every form an AVX2 baseline licenses is
 lowered, real Haswell programs run, and the first run on real Windows found the per-thread
-slots outside their block (397). **Before that (2026-11-19):** the game folder holds the full `--fma=exact` build for a test;
+slots outside their block (397); with that fixed, all of it runs there (400). **Before that (2026-11-19):** the game folder holds the full `--fma=exact` build for a test;
 the holder then wants the faster default back, built at `build/Starfield-default.exe` --
-Finding 384's last paragraph has the swap. Open: whether an exception inside a stub unwinds
-on Windows as under wine (Open questions).
+Finding 384's last paragraph has the swap.
 
 **Status:** the rewriter works. `tool/detour.py` rewrites **804,925 of 804,948 VEX
 sites -- 99.99%** -- through 202,911 detours, and every `make detour-verify` invariant
@@ -14191,6 +14190,26 @@ number that is easy to compute is not thereby the number the claim needs.
 **`make check` was green throughout.** Nothing in the suite exercises a borrowing run with a
 clashing passenger, which is why the fixture had to come from outside it.
 
+### Finding 400 -- Windows unwinds a stub as wine does; an empty section it does not load
+
+**`make windows-kit` passes on Windows 11, all eleven.** A fault inside a stub reaches the
+handler with the right frame (`unwindstub`, 42), a stub that moved `rsp` hands it one
+sixteen bytes out (`unwindspill`, 99, Finding 381's answer), and a fault in a function whose
+prologue saved xmm registers gets them back (`unwindsave`, 77). The unwinder was the last
+part of the design measured only under wine.
+
+**The control is what failed first, and the rewrite was the reason.** `unwind` faults on a
+plain `mov` the rewrite does not touch, yet on Windows it exited 0 once and 42 the next
+time when started directly, and never returned under cmd. Variants settled it: the original
+with its two AVX instructions patched in place gave 42 both ways, and so did the rewritten
+image with one section-table entry removed: `.avxxdat`, added with no bytes at the address
+of the section after it, since no stub needed unwind data. Wine loads that. So `apply`
+adds no empty section now, and `verify`'s header check refuses one, which it does on every
+build made before. Only an image with no stub can have had it.
+
+**And `run.cmd` itself stopped on Windows first**: `echo ... want 0>> result.txt` is a
+redirection of handle 0, cmd's standard input. Wine's cmd took it as text.
+
 ### Finding 399 -- code outside `.text` was passed over without a word
 
 **The rewriter reads `.text`, and its report said 100% of that.** An image with AVX code in
@@ -14209,7 +14228,7 @@ each measured under wine, whose `RtlVirtualUnwind` is wine's.
 `make windows-kit` gathers the rewritten programs, their SSE references and the four unwind
 fixtures in one folder with a `run.cmd` that runs and judges them: copied to any Windows
 machine, it needs nothing else. Under wine all six judged by exit code answer as they
-should; the five judged by output say NOT COMPARED, since wine's `fc` is a stub. Finding
+should, and on Windows 11 all eleven do (Finding 400); the five judged by output say NOT COMPARED, since wine's `fc` is a stub. Finding
 397's own run was the same programs by hand, less the unwind fixtures.
 
 ### Finding 397 -- Windows gives no zero fill, so the slots were in nobody's memory
@@ -25050,10 +25069,9 @@ the project's largest risk.
 
 ## Open questions
 
-- **New (2026-12-17): does an exception inside a stub unwind under Windows as it does
-  under wine?** `make windows-kit` answers it on any Windows machine (Finding 398). The
-  holder lent fmake's VM for Findings 385 and 386, so using it for this is asked anew.
-  Blocks only the claim: best guess, it does, since the records are by the documentation.
+- ~~Does an exception inside a stub unwind under Windows as it does under wine?~~
+  **Yes, exactly** (2026-12-17, fmake's VM, the holder's yes through dirigent): 42, 99 and
+  77, the three answers wine gives. Finding 400.
 - ~~Do Findings 385 and 386 hold under Windows' loader, not only wine's?~~ **Both do,
   and the thing under them did not** (2026-12-17, on fmake's Windows 11 VM, the holder's
   yes). The block is 16-byte aligned and a DLL's added directory is honoured; but Windows

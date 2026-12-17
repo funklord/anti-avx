@@ -15483,6 +15483,12 @@ def header_problems(data):
 			out.append(f"{name}: raw data runs past the end of the file")
 		if vaddr % image.section_alignment:
 			out.append(f"{name}: virtual address is not section-aligned")
+		# **No section is empty.** One of no size at the address of the
+		# next loaded under wine and made Windows run the image one way
+		# from a console and another way from cmd. Finding 400.
+		if not vsize and not rsize:
+			out.append(f"{name}: an empty section, which Windows does not "
+			           f"load reliably")
 		if raddr % image.file_alignment:
 			out.append(f"{name}: raw pointer is not file-aligned")
 		highest = max(highest, vaddr + vsize)
@@ -21490,8 +21496,10 @@ def apply_all(binary, listing, output):
 	xdata, pdata = stub_unwind(extents, prologues, image_base, existing,
 	                           xdata_rva + len(segments), helpers, frames)
 	xdata = segments + xdata
-	image, got = add_section(image, XDATA_NAME, xdata, UNWIND_FLAGS)
-	assert got == xdata_rva, "unwind section moved"
+	# Not where no stub needs unwind data: see `header_problems`.
+	if xdata:
+		image, got = add_section(image, XDATA_NAME, xdata, UNWIND_FLAGS)
+		assert got == xdata_rva, "unwind section moved"
 	pdata_rva = next_section_rva(image)
 	image, got = add_section(image, PDATA_NAME, pdata, UNWIND_FLAGS)
 	# **The index section, last, and in a section of its own.** It holds

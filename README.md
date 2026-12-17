@@ -103,7 +103,8 @@ clang with `-mavx2`, a relocated DLL among them, are rewritten and must
 print exactly what their SSE builds print, so the tool is also held to real
 compiler output it did not see written. Those programs, and SQLite and
 Eigen built for Haswell, have been run on Windows 11 as well as wine;
-`make windows-kit` makes a folder that repeats it on any Windows machine. A structural verifier re-derives every detour from the finished
+`make windows-kit` makes a folder that repeats it, exceptions raised
+inside rewritten code included, on any Windows machine. A structural verifier re-derives every detour from the finished
 image.
 
 **What it does not do.** FMA becomes a multiply and an add, which rounds
