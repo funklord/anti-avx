@@ -2,12 +2,18 @@
 """Rewrite an AVX executable so it runs on a CPU without AVX.
 
     anti-avx [OPTIONS] INPUT.exe OUTPUT.exe
+    anti-avx [OPTIONS] DIRECTORY OUTPUT_DIRECTORY
     anti-avx --survey DIRECTORY
     anti-avx --check FILE
 
 INPUT is an x86-64 Windows executable built with /arch:AVX or /arch:AVX2.
 OUTPUT is the same program with every VEX instruction a CPU without AVX can
 reach lowered to SSE, checked by the structural verifier before it is kept.
+
+Given a DIRECTORY, every x86-64 executable and DLL under it is put to
+`--check`, and each that needs rewriting is written to the same place under
+OUTPUT_DIRECTORY, to be copied over a copy of the program. Nothing under
+DIRECTORY is changed, and what a file that fails leaves out is named.
 
 `--survey` answers the question a user has first: which of a game's
 executables and DLLs carry VEX code at all. It lists every x86-64 PE under
@@ -168,6 +174,46 @@ def survey(directory):
 	return 0
 
 
+def images_under(directory, besides):
+	"""Every x86-64 PE under `directory`, but for what is under `besides`."""
+	for root, dirs, names in os.walk(directory):
+		dirs[:] = sorted(one for one in dirs
+		                 if (Path(root) / one).resolve() != besides)
+		for name in sorted(names):
+			path = Path(root) / name
+			if not name.lower().endswith((".exe", ".dll")):
+				continue
+			try:
+				if pe_image.headers_of(path).machine == AMD64:
+					yield path
+			except (OSError, SystemExit):		# SystemExit: not a PE32+
+				continue
+
+
+def rewrite_directory(source, output, options):
+	"""Rewrite what under `source` needs it, each to its place in `output`."""
+	done, failed, left = [], [], 0
+	for path in images_under(source, output):
+		place = path.relative_to(source)
+		judged = subprocess.run([sys.executable, str(TOOL / "reach.py"),
+		                         str(path)], stdout=subprocess.PIPE, text=True)
+		if judged.returncode == 0:
+			left += 1
+			continue
+		print(f"anti-avx: {place} needs rewriting", flush=True)
+		if judged.returncode != 1 or subprocess.run(
+				[sys.executable, str(HERE / "anti-avx"), *options, str(path),
+				 str(output / place)]).returncode:
+			failed.append(place)
+		else:
+			done.append(place)
+	print(f"anti-avx: {len(done)} rewritten into {output}, {left} that run "
+	      f"without AVX as they are, {len(failed)} failed")
+	for place in failed:
+		print(f"anti-avx: NOT rewritten: {place}", file=sys.stderr)
+	return 1 if failed else 0
+
+
 def main(argv):
 	keep = "--keep-work" in argv
 	verify = "--no-verify" not in argv
@@ -192,6 +238,13 @@ def main(argv):
 		print(__doc__.strip().splitlines()[2].strip(), file=sys.stderr)
 		return 2
 	source, output = Path(paths[0]).resolve(), Path(paths[1]).resolve()
+	if source.is_dir():
+		if source == output or output.is_file():
+			return fail("OUTPUT_DIRECTORY must be another directory")
+		if shutil.which("objdump") is None:
+			return fail("objdump is not installed; it comes with binutils")
+		return rewrite_directory(source, output,
+		                         [a for a in argv if a.startswith("--")])
 	if not source.is_file():
 		return fail(f"{source}: no such file")
 	if source == output:

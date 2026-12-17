@@ -109,8 +109,7 @@ image.
 twice where the hardware rounds once (421 sites in Starfield). `--fma=exact`
 rounds single-precision FMA once, bit for bit as the hardware does -- 396
 of Starfield's 421, scalar and packed alike -- at the price of a call per
-element; double-precision FMA still rounds twice. Bundled DLLs
-are not rewritten unless each is given to it. A Steam executable has to be unpacked with Steamless
+element; double-precision FMA still rounds twice. A Steam executable has to be unpacked with Steamless
 first, because its DRM section disassembles as code that is not there.
 The tool takes the binary as an argument and reads the PE headers,
 `.pdata` and relocations, so a game update means a fresh unpack and a
@@ -229,6 +228,15 @@ keeps the listing and the logs. `--fma=exact` makes a single-precision FMA
 round once, as the hardware does, where the default multiply and add rounds
 twice; it matters where results must be reproducible to the last bit, such
 as deterministic physics or a lockstep replay.
+
+```sh
+./anti-avx GAME_DIRECTORY OUTPUT_DIRECTORY
+```
+
+does that for a whole program: every 64-bit executable and DLL under the
+first directory is put to the check described below, and each that needs
+rewriting is written to the same place under the second. The first is left
+as it was.
 
 ```sh
 ./anti-avx --survey GAME_DIRECTORY

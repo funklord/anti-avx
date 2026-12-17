@@ -1990,7 +1990,8 @@ $(BUILD_DIR)/mingw-front.exe: $(BUILD_DIR)/mingw-symbols.exe anti-avx \
 # rewrite holds no VEX and must not be. The games measured in tool/reach.py
 # are not in the tree, so this pair is what the gate can hold it to.
 # Finding 389.
-check-reach: $(BUILD_DIR)/mingw-avx2.exe $(BUILD_DIR)/mingw-rewritten.exe
+check-reach: $(BUILD_DIR)/mingw-avx2.exe $(BUILD_DIR)/mingw-rewritten.exe \
+             $(BUILD_DIR)/mingw-avx2.dll $(BUILD_DIR)/mingw-sse.exe
 	@./anti-avx --check $(BUILD_DIR)/mingw-avx2.exe > $(BUILD_DIR)/reach-avx2.log; \
 	  test $$? = 1 || { cat $(BUILD_DIR)/reach-avx2.log; \
 	    echo "check-reach: the -mavx2 build was not called a baseline build"; exit 1; }
@@ -1998,6 +1999,23 @@ check-reach: $(BUILD_DIR)/mingw-avx2.exe $(BUILD_DIR)/mingw-rewritten.exe
 	  test $$? = 0 || { cat $(BUILD_DIR)/reach-sse.log; \
 	    echo "check-reach: the rewritten build was called one"; exit 1; }
 	@echo "check-reach: the -mavx2 build needs rewriting and its rewrite does not"
+# A program's folder, given whole: the two that need it are rewritten where
+# they stood, and the one that does not is left out.
+	@set -e; \
+	in=$(BUILD_DIR)/folder-in; out=$(BUILD_DIR)/folder-out; \
+	mkdir -p $$in/bin; \
+	cp $(BUILD_DIR)/mingw-avx2.exe $$in/game.exe; \
+	cp $(BUILD_DIR)/mingw-sse.exe $$in/plain.exe; \
+	cp $(BUILD_DIR)/mingw-avx2.dll $$in/bin/lib.dll; \
+	rm -f $$out/game.exe $$out/plain.exe $$out/bin/lib.dll; \
+	./anti-avx $$in $$out > $(BUILD_DIR)/folder.log 2>&1 || \
+		{ cat $(BUILD_DIR)/folder.log; exit 1; }; \
+	cmp $(BUILD_DIR)/mingw-avx2.exe $$in/game.exe; \
+	test -f $$out/game.exe && test -f $$out/bin/lib.dll \
+		&& test ! -e $$out/plain.exe || \
+		{ echo "check-reach: the folder was not rewritten as it should"; \
+		  cat $(BUILD_DIR)/folder.log; exit 1; }
+	@echo "check-reach: a folder's baseline images are rewritten, and only they"
 
 check-mingw: $(BUILD_DIR)/mingw-rewritten.exe $(BUILD_DIR)/mingw-sse.exe \
              $(BUILD_DIR)/mingw-symbols.exe $(BUILD_DIR)/mingw-front.exe \
@@ -2303,7 +2321,10 @@ clean:
 	      $(BUILD_DIR)/scalar_one.bin $(BUILD_DIR)/scalar_main.c \
 	      $(BUILD_DIR)/scalar_original.s $(BUILD_DIR)/scalar_original \
 	      $(BUILD_DIR)/scalar_lowered.s $(BUILD_DIR)/scalar_lowered \
-	      $(FORMS_OUT) \
+	      $(FORMS_OUT) $(BUILD_DIR)/folder.log \
+	      $(BUILD_DIR)/folder-in/game.exe $(BUILD_DIR)/folder-in/plain.exe \
+	      $(BUILD_DIR)/folder-in/bin/lib.dll $(BUILD_DIR)/folder-out/game.exe \
+	      $(BUILD_DIR)/folder-out/bin/lib.dll \
 	      $(SCHEMA_DIR)/pe.py $(SCHEMA_DIR)/pe.made $(SCHEMA_DIR)/pe.kept \
 	      $(OBJS) $(TEST_OBJS) $(TEST_BINS) $(DEPS)
 	@echo "clean: removed $(LISTING) $(REPORT) $(PATCHED) $(DETOURED) $(BUILD_DIR)/icache_bench $(OBJS) $(TEST_OBJS) $(TEST_BINS) $(DEPS)"
