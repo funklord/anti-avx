@@ -1177,7 +1177,7 @@ $(BUILD_DIR)/sse-%.exe: $(BUILD_DIR)/pe-%.exe $(BUILD_DIR)/pe-%.asm \
                            tool/detour.py tool/patch.py tool/outside.py \
                            tool/scratch.py tool/targets.py tool/lower.py \
                            tool/pe_image.py tool/generated/pe.py \
-                           tool/scalar.py tool/whole.py
+                           tool/scalar.py tool/whole.py tool/stub_check.py
 	$(PYTHON) tool/detour.py apply $(BUILD_DIR)/pe-$*.exe \
 	          $(BUILD_DIR)/pe-$*.asm $@
 
@@ -1468,11 +1468,16 @@ check-verify: $(PE_FIXED) $(PE_SOURCES) $(PE_LISTINGS)
 		{ echo "check-verify: the tlspage control failed, but not"; \
 		  echo "              through the TLS page check"; exit 1; }
 # **The TLS block one slot short**, which wine would not mind and Windows
-# would pay for with a heap block (Finding 397).
+# would pay for with a heap block (Finding 397); and the scratch scan of
+# Finding 395, whose every claim `verify` used to take from the scan itself.
 	@set -e; \
 	$(PYTHON) tool/detour.py sabotage $(BUILD_DIR)/sse-ymm.exe \
 		$(BUILD_DIR)/bad-tlsblock.exe tlsblock > /dev/null; \
-	for pair in "tlsblock:ymm:do not reach over the slots"; do \
+	ANTI_AVX_SABOTAGE=negation $(PYTHON) tool/detour.py apply \
+		$(BUILD_DIR)/pe-negated.exe $(BUILD_DIR)/pe-negated.asm \
+		$(BUILD_DIR)/bad-negation.exe > /dev/null 2>&1; \
+	for pair in "tlsblock:ymm:do not reach over the slots" \
+	            "negation:negated:used for scratch are read"; do \
 		kind=`echo "$$pair" | cut -d: -f1`; \
 		from=`echo "$$pair" | cut -d: -f2`; \
 		want=`echo "$$pair" | cut -d: -f3`; \
@@ -1487,7 +1492,7 @@ check-verify: $(PE_FIXED) $(PE_SOURCES) $(PE_LISTINGS)
 			{ echo "check-verify: the $$kind control failed, but not"; \
 			  echo "              through its own check"; exit 1; }; \
 	done
-	@echo "check-verify: all seventeen controls rejected, each by its own check"
+	@echo "check-verify: all eighteen controls rejected, each by its own check"
 
 # Build AVX PEs, rewrite them, and run both halves under wine. The originals
 # must fail -- this CPU has no AVX -- and each rewritten one must return its
@@ -2293,6 +2298,7 @@ clean:
 	      $(BUILD_DIR)/sse-runborrow.exe $(BUILD_DIR)/sse-runborrow-tls.exe \
 	      $(BUILD_DIR)/bad-tlspage.exe $(BUILD_DIR)/verify-bad-tlspage.log \
 	      $(BUILD_DIR)/bad-tlsblock.exe $(BUILD_DIR)/verify-bad-tlsblock.log \
+	      $(BUILD_DIR)/bad-negation.exe $(BUILD_DIR)/verify-bad-negation.log \
 	      $(INTEGER_OUT) $(BUILD_DIR)/scalar_one.s $(BUILD_DIR)/scalar_one.o \
 	      $(BUILD_DIR)/scalar_one.bin $(BUILD_DIR)/scalar_main.c \
 	      $(BUILD_DIR)/scalar_original.s $(BUILD_DIR)/scalar_original \

@@ -14221,6 +14221,27 @@ aligned, so Finding 385's declaration is honoured.
 rewritten program runs it under wine, and a loader is exactly what wine reimplements.
 `tool` has no Windows gate, the VM being another project's; this run is repeated by hand.
 
+### Finding 396 -- `verify` reads the scratch registers for itself
+
+**Findings 52 and 395 were the same failure twice**: `scratch` called a live register dead,
+and everything that checked its answer asked it. `tool/stub_check.py` shares nothing with
+it. It runs each finished stub on names for values, to learn which vector registers do not
+hold at the end what they held, and walks the original instructions from the window's end
+for a read of one before a write, with its own reading of what an instruction does. It
+also holds a stub to reading first whatever its window read first, which is how a scratch
+register ruins a neighbour the window took along.
+
+It errs the other way from the scan: it reports only a read it can follow a path to, and
+counts the rest. On the old tool's output it names the three stubs behind Eigen's wrong
+inverse and the `vxorps` that read them; on today's, 543 scratch registers in Eigen, 474
+overwritten on every path and 69 not read on any path followed. On all
+of Starfield: 7,904 scratch registers, 7,476 overwritten on every path, 428 not read on any
+path followed, none read. **It was itself wrong three
+ways at first, each a false alarm** that Starfield or `check-forms` raised: a window's
+branch to its own inside, the code a stub runs on over after a `jmp`, and a gather, which
+clears a mask it does not name last. The control
+puts Finding 395 back and must be refused.
+
 ### Finding 395 -- a negation was read as a zeroing, and its register as dead
 
 **`vxorps signs(%rip),%xmm5,%xmm5` negates `xmm5`, and the scratch scan took it for

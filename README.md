@@ -153,6 +153,8 @@ tool/targets.py        branch targets from .reloc, .pdata, .xdata, switch
                        tables and SEH scope tables
 tool/whole.py          what SSE has no form for -- gathers, masked moves,
                        per-element shifts -- done on values in memory
+tool/stub_check.py     verify's own reading of which vector registers a stub
+                       may use for scratch; shares nothing with scratch.py
 tool/scalar.py         BMI1, BMI2, LZCNT and MOVBE, which an AVX2 baseline
                        also licenses
 tool/outside.py        the code .pdata does not describe

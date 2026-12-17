@@ -70,6 +70,7 @@ import pe_image
 import resync
 import scalar
 import scratch as scratch_finder
+import stub_check
 import targets as target_set
 import whole
 
@@ -18998,7 +18999,7 @@ ISLAND_GAP = 256
 # Sabotage kinds that break the COLLECTOR rather than an image, so an
 # unchanged output is correct for them and an error for everything else.
 CODE_KINDS = ("badrow", "staleupper", "conservative", "switchbase",
-              "callbackslot")
+              "callbackslot", "negation")
 
 # **Controls for the checks no broken IMAGE can express.** `sabotage`
 # corrupts an artifact, which is enough for a check that reads bytes: the
@@ -19013,6 +19014,13 @@ CODE_KINDS = ("badrow", "staleupper", "conservative", "switchbase",
 # no hot path pays for it, and named in `SABOTAGE` beside the image kinds
 # so the two are found together. Finding 231.
 CODE_SABOTAGE = os.environ.get("ANTI_AVX_SABOTAGE", "")
+if CODE_SABOTAGE == "negation":
+	# Finding 395 put back: an exclusive or that names one register, its
+	# other operand being memory, is taken for that register's zeroing.
+	scratch_finder.zeroes = lambda mnemonic, operands: (
+		mnemonic in scratch_finder.ZEROING and len(
+			{n for one in operands for n in scratch_finder.xmm_numbers(one)})
+		== 1 and "(" not in operands[-1])
 
 # **Both of these have to force the TEB path, and the first attempt at
 # `tebconst` did not.** It emptied the patch tables and left the forcing
@@ -19048,6 +19056,7 @@ SABOTAGE = {
 	"tebcall": "no call lies inside a TEB save bracket",
 	"tlsalign": "the TLS directory changes only as sanctioned",
 	"tlsblock": "every thread's TLS block reaches over the slots",
+	"negation": "no stub ruins a vector register still to be read",
 	"tlspage": "a TLS directory the rewrite added is the page it builds",
 	"callbackslot": "an empty callback array gets an array of its own",
 }
@@ -22895,6 +22904,25 @@ def verify(original, patched, listing=None):
 			print(f"verify: no stub clobbers a general-purpose register "
 			      f"its site was still using, across {len(placed):,} "
 			      f"placed window(s)")
+		# **And the vector registers, by a reading of its own.** The scan
+		# that hands them out has been wrong twice, and every check of it
+		# asked it. See `stub_check`. Finding 396.
+		loose, told = stub_check.stub_xmm_problems(
+			done.stdout, placed, where, stubs[1], instructions, gaps_run)
+		if loose:
+			print(f"verify: FAILED -- {len(loose):,} vector register(s) a "
+			      f"stub used for scratch are read afterwards",
+			      file=sys.stderr)
+			for site, stub_at, register, reader in loose[:8]:
+				print(f"    site 0x{site:x}, stub 0x{stub_at:x}: "
+				      f"%xmm{register}, read at 0x{reader:x}",
+				      file=sys.stderr)
+			problems += 1
+		else:
+			print("verify: no vector register a stub used for scratch is "
+			      "read before it is written"
+			      + "".join(f", {count:,} {what}" for what, count
+			                in told.items()))
 	# **Every call in the stub section is a swallowed one, and this counts
 	# them rather than forbidding them.** The first version of this check
 	# asserted that no stub contains a call at all, which is a stronger
