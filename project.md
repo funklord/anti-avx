@@ -14190,6 +14190,19 @@ number that is easy to compute is not thereby the number the claim needs.
 **`make check` was green throughout.** Nothing in the suite exercises a borrowing run with a
 clashing passenger, which is why the fixture had to come from outside it.
 
+### Finding 398 -- the unwinder has been wine's too, and a kit to ask Windows
+
+**What Finding 397 was for the loader is still open for the unwinder.** That a handler is
+reached from inside a stub, that a chained record's own codes are applied, and that a stub
+which moved `rsp` hands its handler a frame sixteen bytes out (Findings 46, 67 and 381) were
+each measured under wine, whose `RtlVirtualUnwind` is wine's.
+
+`make windows-kit` gathers the rewritten programs, their SSE references and the four unwind
+fixtures in one folder with a `run.cmd` that runs and judges them: copied to any Windows
+machine, it needs nothing else. Under wine all six judged by exit code answer as they
+should; the five judged by output say NOT COMPARED, since wine's `fc` is a stub. Finding
+397's own run was the same programs by hand, less the unwind fixtures.
+
 ### Finding 397 -- Windows gives no zero fill, so the slots were in nobody's memory
 
 **On real Windows the default rewrite wrote every saved upper half past the end of a heap
@@ -14219,7 +14232,7 @@ aligned, so Finding 385's declaration is honoured.
 
 **What was measured was true and what was concluded was not.** Every gate that runs a
 rewritten program runs it under wine, and a loader is exactly what wine reimplements.
-`tool` has no Windows gate, the VM being another project's; this run is repeated by hand.
+No gate here runs Windows, the VM being another project's; Finding 398 has the kit.
 
 ### Finding 396 -- `verify` reads the scratch registers for itself
 
@@ -25028,6 +25041,10 @@ the project's largest risk.
 
 ## Open questions
 
+- **New (2026-12-17): does an exception inside a stub unwind under Windows as it does
+  under wine?** `make windows-kit` answers it on any Windows machine (Finding 398). The
+  holder lent fmake's VM for Findings 385 and 386, so using it for this is asked anew.
+  Blocks only the claim: best guess, it does, since the records are by the documentation.
 - ~~Do Findings 385 and 386 hold under Windows' loader, not only wine's?~~ **Both do,
   and the thing under them did not** (2026-12-17, on fmake's Windows 11 VM, the holder's
   yes). The block is 16-byte aligned and a DLL's added directory is honoured; but Windows

@@ -80,7 +80,7 @@ DEPS       = $(OBJS:.o=.d) $(TEST_OBJS:.o=.d)
 .PHONY: all test check schema schema-write check-image style style-source style-tool style-docs verify check-verify \
         check-f16c \
         check-f16c-exhaustive check-f16c-oracle check-fmaddsub check-permil \
-        check-isa check-mingw check-integers check-scalar \
+        check-isa check-mingw windows-kit check-integers check-scalar \
         check-forms check-reach \
         scan report \
         coverage disassemble patch patch-plan patch-verify detour bench outside \
@@ -2017,6 +2017,28 @@ check-reach: $(BUILD_DIR)/mingw-avx2.exe $(BUILD_DIR)/mingw-rewritten.exe \
 		  cat $(BUILD_DIR)/folder.log; exit 1; }
 	@echo "check-reach: a folder's baseline images are rewritten, and only they"
 
+# **The same programs, to be run on real Windows.** Every gate here runs a
+# rewritten program under wine, whose loader and unwinder are wine's, and
+# Windows' did not do what wine's had (Finding 397). Copy the folder this
+# makes to a Windows machine and start run.cmd there.
+WINDOWS_KIT = mingw-sse.exe mingw-rewritten.exe mingw-clang-sse.exe \
+              integers-sse.exe integers-gcc-sse.exe integers-clang-sse.exe \
+              mingw-host.exe mingw-sse.dll mingw-rewritten.dll fmahost.exe \
+              fmadll-notls-sse.dll fmadll-empty-sse.dll sse-unwind.exe \
+              sse-unwindstub.exe sse-unwindsave.exe sse-unwindspill.exe
+
+$(BUILD_DIR)/sse-unwindspill.exe: $(BUILD_DIR)/pe-unwindspill.exe \
+                                  $(BUILD_DIR)/pe-unwindspill.asm \
+                                  tool/detour.py
+	$(PYTHON) tool/detour.py --spill=stack apply $(wordlist 1,2,$^) $@
+
+windows-kit: $(addprefix $(BUILD_DIR)/,$(WINDOWS_KIT)) fixture/windows/run.cmd
+	@mkdir -p $(BUILD_DIR)/windows-kit
+	@cp $(addprefix $(BUILD_DIR)/,$(WINDOWS_KIT)) $(BUILD_DIR)/windows-kit/
+	@sed 's/$$/\r/' fixture/windows/run.cmd > $(BUILD_DIR)/windows-kit/run.cmd
+	@echo "windows-kit: copy $(BUILD_DIR)/windows-kit to a Windows machine"
+	@echo "             and start run.cmd there; result.txt holds the answer"
+
 check-mingw: $(BUILD_DIR)/mingw-rewritten.exe $(BUILD_DIR)/mingw-sse.exe \
              $(BUILD_DIR)/mingw-symbols.exe $(BUILD_DIR)/mingw-front.exe \
              $(BUILD_DIR)/mingw-clang-sse.exe $(BUILD_DIR)/mingw-host.exe \
@@ -2321,6 +2343,7 @@ clean:
 	      $(BUILD_DIR)/scalar_one.bin $(BUILD_DIR)/scalar_main.c \
 	      $(BUILD_DIR)/scalar_original.s $(BUILD_DIR)/scalar_original \
 	      $(BUILD_DIR)/scalar_lowered.s $(BUILD_DIR)/scalar_lowered \
+	      $(addprefix $(BUILD_DIR)/windows-kit/,$(WINDOWS_KIT) run.cmd) \
 	      $(FORMS_OUT) $(BUILD_DIR)/folder.log \
 	      $(BUILD_DIR)/folder-in/game.exe $(BUILD_DIR)/folder-in/plain.exe \
 	      $(BUILD_DIR)/folder-in/bin/lib.dll $(BUILD_DIR)/folder-out/game.exe \
@@ -2392,6 +2415,7 @@ help:
 	@echo '              against its SSE build under wine, and scalar FMA'
 	@echo '              rewritten both ways against fmaf and mul+add'
 	@echo '  check-fma   --fma=exact against the original under qemu'
+	@echo '  windows-kit a folder of rewritten programs to run on Windows'
 	@echo '  bench       what a detour costs on this CPU (a timing run)'
 	@echo '  placement   where the detours land: functions and loop bodies'
 	@echo '  outside     the code .pdata does not describe'
