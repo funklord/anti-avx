@@ -310,7 +310,7 @@ check-shadow-pe:
 		{ echo "check-shadow-pe: wine is not installed"; exit 1; }
 	@set -e; \
 	mkdir -p $(PE_PREFIX); \
-	for name in crossregion laneswap lanemem bcast permmem permil onegpr nogpr noxmm regmove nonvol unwindsave \
+	for name in crossregion laneswap lanemem bcast permmem permil onegpr implicitgpr nogpr noxmm regmove nonvol unwindsave \
 	            backward backtarget commute laneconv \
 	            fmamem fma231 fma132 fmareg fmareg213 fmareg132 \
 	            fmasub fmaas fmasa fnmreg fnmmem blendv blendv0 blendvx0 \
@@ -376,6 +376,8 @@ check-shadow-pe:
 	echo "                 across the site, so the block pointer has ONE"; \
 	echo "                 dead register and the index borrows a live one,"; \
 	echo "                 stashed in an xmm. Cutting the restore gives 37"; \
+	echo "check-shadow-pe: implicitgpr -- the seventh is live through a mul"; \
+	echo "                 that does not name it. Reading names alone gives 37"; \
 	echo "check-shadow-pe: nogpr -- all SEVEN live, so nothing is dead and"; \
 	echo "                 both borrows are saved in the callee home space,"; \
 	echo "                 the block for the whole stub. Cutting the block"; \

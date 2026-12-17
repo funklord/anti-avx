@@ -1635,6 +1635,7 @@ def window_gpr_unnamed(home, start, window):
 	at = bisect.bisect_left(plain, (start,))
 	while at < len(plain) and plain[at][0] < start + window:
 		named |= gprs_named(plain[at][3] or "")
+		named |= gprs_implicit(plain[at][2], plain[at][3])
 		at += 1
 	return frozenset(GPR_NUMBERS[name]
 	                 for name in frozenset(VOLATILE_GPRS) - named)
@@ -2728,6 +2729,53 @@ def gprs_named(operands):
 	return frozenset(found)
 
 
+# **What an instruction reads without naming**, by mnemonic. objdump writes
+# `mul %rcx` and not the `rax` it multiplies by, so text alone says the
+# `mov $0x51eb851f,%eax` above it was for nothing -- and where the product's
+# low half is then discarded, as in every division by a constant, nothing
+# after it contradicts that. A register wrongly dead is a borrow over a live
+# value, and `verify` asks the same oracle. Only the volatile ones: `cpuid`
+# and `cmpxchg16b` touch `rbx`, `rep movs` `rsi` and `rdi`, and no stub
+# borrows those. Finding 391.
+IMPLICIT_GPRS = {
+	**dict.fromkeys(("mul", "imul", "div", "idiv"), ("rax", "rdx")),
+	**dict.fromkeys(("cbtw", "cwtl", "cltq", "cwtd", "cltd", "cqto", "lahf",
+	                 "sahf", "xlat", "cmpxchg"), ("rax",)),
+	**dict.fromkeys(("stos", "lods", "scas"), ("rax", "rcx")),
+	**dict.fromkeys(("rep", "repz", "repnz", "loop", "loope", "loopne",
+	                 "jcxz", "jecxz", "jrcxz", "xgetbv"), ("rcx",)),
+	**dict.fromkeys(("cmpxchg8b", "cmpxchg16b", "cpuid", "monitor",
+	                 "mwait"), ("rax", "rcx", "rdx")),
+	**dict.fromkeys(("pcmpestri", "pcmpestrm", "vpcmpestri", "vpcmpestrm"),
+	                ("rax", "rdx")),
+	"mulx": ("rdx",), "syscall": VOLATILE_GPRS, "int": VOLATILE_GPRS,
+}
+PREFIX_WORDS = ("lock", "rep", "repz", "repnz", "bnd", "notrack", "data16",
+                "addr32", "cs", "ds", "es", "fs", "gs", "ss")
+
+
+def gprs_implicit(mnemonic, operands):
+	"""The volatile GPRs an instruction uses that its operands do not name.
+
+	A prefix is printed as the mnemonic and the instruction behind it as
+	the operands: `rep stos %al,%es:(%rdi)`, `lock cmpxchg %ecx,(%rdx)`.
+	"""
+	found = set()
+	words = [mnemonic] + (operands or "").split()
+	for at, word in enumerate(words):
+		# `jrcxz,pn` carries its hint; `mulq` and `idivl` a width.
+		word = word.partition(",")[0]
+		name = word if word in IMPLICIT_GPRS else word[:-1] \
+			if word[-1:] in ("b", "w", "l", "q") else None
+		if name == "imul" and (operands or "").count("%") \
+				and len(inplace.split_operands(" ".join(words[at + 1:]))) > 1:
+			name = None		# two and three operands name all they use
+		found.update(IMPLICIT_GPRS.get(name, ()))
+		if word not in PREFIX_WORDS:
+			break
+	return frozenset(found)
+
+
 def gpr_effect(mnemonic, operands):
 	"""`(read, written)` volatile GPRs for one instruction.
 
@@ -2755,7 +2803,7 @@ def gpr_effect(mnemonic, operands):
 	the frame size. **What the ABI permits a callee to do is not what this
 	program relies on it not doing**, and only the second is safe to assume.
 	"""
-	named = gprs_named(operands)
+	named = gprs_named(operands) | gprs_implicit(mnemonic, operands)
 	if mnemonic.startswith("call"):
 		return (named | ARGUMENT_GPRS, frozenset())
 	if mnemonic.startswith("ret"):
@@ -2907,6 +2955,7 @@ def gpr_function_scope(plain, ranges, standard=()):
 		if i < 0 or address >= ranges[i][1]:
 			continue
 		mentioned[i].update(gprs_named(operands or ""))
+		mentioned[i].update(gprs_implicit(mnemonic, operands))
 		if mnemonic.startswith("call"):
 			mentioned[i].update(ARGUMENT_GPRS)
 		last_mnemonic[i] = mnemonic
@@ -3854,7 +3903,8 @@ def gpr_free_at(home, address):
 	if at >= last or plain[at][0] != address:
 		return frozenset()
 	free = frozenset(VOLATILE_GPRS) - live[at] \
-		- gprs_named(plain[at][3] or "")
+		- gprs_named(plain[at][3] or "") \
+		- gprs_implicit(plain[at][2], plain[at][3])
 	return frozenset(GPR_NUMBERS[name] for name in free)
 
 
@@ -3877,7 +3927,8 @@ def window_gpr_free(home, start, window):
 	while at < len(plain) and plain[at][0] < start + window:
 		here = gpr_free_at(home, plain[at][0]) \
 			- frozenset(GPR_NUMBERS[name]
-			            for name in gprs_named(plain[at][3] or ""))
+			            for name in gprs_named(plain[at][3] or "")
+			            | gprs_implicit(plain[at][2], plain[at][3]))
 		free = here if free is None else (free & here)
 		if not free:
 			return frozenset()
@@ -16293,6 +16344,27 @@ GPR_CASES = [
 	 [("nop", ""), ("mov", "(%r10),%r10"), ("ret", "")], 0, "r10", True),
 	("a memory destination is not a write of its base",
 	 [("nop", ""), ("mov", "%rax,(%r10)"), ("ret", "")], 0, "r10", True),
+	# What no operand names. Each is followed by a full write, which is
+	# what hid it: the value is used and then nothing mentions it.
+	("a division by a constant reads rax without naming it",
+	 [("mov", "$0x51eb851f,%eax"), ("nop", ""), ("mul", "%ecx"),
+	  ("mov", "%edx,%r8d"), ("mov", "$0x0,%eax"), ("mov", "$0x0,%edx"),
+	  ("ret", "")], 1, "rax", True),
+	("idivl takes its width suffix",
+	 [("nop", ""), ("idivl", "0x8(%rsp)"), ("mov", "%edx,%r8d"),
+	  ("mov", "$0x0,%eax"), ("ret", "")], 0, "rax", True),
+	("a two-operand imul names all it reads",
+	 [("nop", ""), ("imul", "%rcx,%r8"), ("mov", "$0x0,%eax"),
+	  ("ret", "")], 0, "rax", False),
+	("rep reads its count",
+	 [("nop", ""), ("rep", "stos %al,%es:(%rdi)"), ("mov", "$0x0,%ecx"),
+	  ("ret", "")], 0, "rcx", True),
+	("a lock prefix does not hide cmpxchg's comparand",
+	 [("nop", ""), ("lock", "cmpxchg %ecx,(%rdx)"), ("mov", "$0x0,%eax"),
+	  ("ret", "")], 0, "rax", True),
+	("mulx reads rdx without naming it",
+	 [("nop", ""), ("mulx", "%r8,%r9,%r10"), ("mov", "$0x0,%edx"),
+	  ("ret", "")], 0, "rdx", True),
 	# The call. Reads the argument registers, kills nothing -- see
 	# `gpr_effect`, where the binary's own __chkstk is the argument.
 	("a call reads the argument registers",

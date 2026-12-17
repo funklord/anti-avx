@@ -14186,6 +14186,34 @@ number that is easy to compute is not thereby the number the claim needs.
 **`make check` was green throughout.** Nothing in the suite exercises a borrowing run with a
 clashing passenger, which is why the fixture had to come from outside it.
 
+### Finding 391 -- a register can be read by an instruction that does not name it
+
+**A stub could take `rax` while the program still needed it, and `verify` passed it.**
+`gpr_effect` calls a volatile register read where an operand names it. objdump writes
+`mul %ecx` and not the `rax` it multiplies by, so in
+
+    mov  $0x40000000,%eax        a magic number, as for a division by a constant
+    vbroadcastss (%rsi),%ymm0    the site
+    mull %ecx                    reads rax, and names only ecx
+    mov  16(%rdi),%eax           overwrites it
+
+`rax` was next mentioned by a full write and so was dead at the site, where a stub puts
+its block pointer. The high half of the product is then wrong. The fixture `implicitgpr`
+is that program with the other six volatiles live by name: 77 is right, the old tool's
+output answered 37, and every check of `verify` passed, `stub_gpr_problems` asking the
+same oracle. `idiv`, `cqto`, `rep stos`, `cmpxchg`, `xlat`, `cpuid`, `pcmpestri` and BMI2's
+`mulx` hide a read the same way.
+
+`IMPLICIT_GPRS` says what each reads, through a `lock` or `rep` prefix and a width
+suffix, and all three askers use it: the liveness, the whole-function scope, and
+`window_gpr_unnamed`, which lends a register for being unmentioned in the window and so
+could have lent `rax` across a `mul` inside it.
+
+**Starfield's default build is byte-identical with the fix** (2026-12-17), so none of its
+202,983 stubs had taken a register this way. What hides the fault is that a value read
+this way is nearly always named nearby; it needs a product or remainder half of which is
+thrown away, and a site in the few instructions between.
+
 ### Finding 390 -- one reader for the headers, and situ's offsets in it
 
 **Every tool reads a PE through `tool/pe_image.py` now** (2026-12-17, the holder's

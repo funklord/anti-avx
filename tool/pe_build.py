@@ -3497,7 +3497,7 @@ hundred:	.float 100.0
 FRAMES = {"rspcopy": 104, "shadowspill": 40, "regionlive": 40,
           "regioncarry": 72, "swallowcall": 40, "condswallow": 40,
           "regionread": 40, "tlsspill": 40, "spanblock": 72,
-          "dataisland": 40, "repairdrop": 40, "conservative": 40, "switchtable": 40, "laneregadd": 40, "crossregion": 40, "laneswap": 40, "lanemem": 40, "bcast": 40, "permmem": 40, "permil": 40, "onegpr": 40, "nogpr": 56, "noxmm": 56, "ripstore": 56, "runborrow": 56, "regmove": 56, "nonvol": 72, "nonvolbad": 72, "savedstash": 72, "unwindsave": 72, "memsrc": 56}
+          "dataisland": 40, "repairdrop": 40, "conservative": 40, "switchtable": 40, "laneregadd": 40, "crossregion": 40, "laneswap": 40, "lanemem": 40, "bcast": 40, "permmem": 40, "permil": 40, "onegpr": 40, "implicitgpr": 40, "nogpr": 56, "noxmm": 56, "ripstore": 56, "runborrow": 56, "regmove": 56, "nonvol": 72, "nonvolbad": 72, "savedstash": 72, "unwindsave": 72, "memsrc": 56}
 
 # **Samples whose prologue saves a non-volatile xmm**, as `(register,
 # offset from rsp)`. The sample must really do the save in its code AND
@@ -5786,6 +5786,64 @@ _start:
 	addl	%r9d, %eax
 	addl	%r10d, %eax		/* eax = 60 */
 	addl	16(%rdi), %eax		/* + 17 from the upper half */
+	addq	$40, %rsp
+	ret
+func_end:
+	.p2align 5
+source:	.long 17, 0, 0, 0
+	.p2align 5
+sink:	.long 0, 0, 0, 0
+	.long 0, 0, 0, 0
+	.p2align 4
+tls_raw:
+	.long	0x55667788, 0x11223344
+	.long	0, 0
+tls_raw_end:
+tls_index:
+	.long	0
+	.long	0
+tls_callbacks:
+	.quad	0
+	.p2align 3
+tls_directory:
+	.quad	0, 0, 0, 0
+	.long	0, 0
+""")
+
+
+# **`onegpr`, with the last register live only through a name nobody
+# wrote.** `mul %ecx` multiplies by `rax` and objdump prints only `%ecx`.
+# The product's low half is then thrown away, as a division by a constant
+# does, so a liveness that reads operand text sees `rax` next mentioned by
+# a full write and calls it dead across the site. The other five volatiles
+# are live by name, `rax` is the only one left, and the block pointer goes
+# there. Finding 391.
+#
+# 2^30 * 160 is 40 * 2^32, so edx = 40; 40 + 4 + 5 + 6 + 5 = 60, and
+# 60 + 17 = 77, the 17 from an upper half.
+PROGRAMS["implicitgpr"] = (77, """
+	.text
+	.globl _start
+_start:
+	subq	$40, %rsp
+	vzeroupper
+	leaq	source(%rip), %rsi
+	leaq	sink(%rip), %rdi
+	movl	$160, %ecx
+	movl	$4, %r8d
+	movl	$5, %r9d
+	movl	$6, %r10d
+	movl	$5, %r11d
+	movl	$0x40000000, %eax	/* read by the mul and by nothing else */
+	vbroadcastss (%rsi), %ymm0	/* 56, and it needs the block */
+	vmovups	%ymm0, (%rdi)
+	mull	%ecx			/* edx = 40 */
+	movl	16(%rdi), %eax		/* 17, and the product's low half gone */
+	addl	%edx, %eax
+	addl	%r8d, %eax
+	addl	%r9d, %eax
+	addl	%r10d, %eax
+	addl	%r11d, %eax
 	addq	$40, %rsp
 	ret
 func_end:
