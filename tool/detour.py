@@ -13642,7 +13642,9 @@ def report_left(addresses, instructions):
 	**A count is not an answer**: 30 left of 50,289 was printed as 99.9%
 	over a loop that would have died on its first turn. What nothing in the
 	image enters cannot run; anything else dies on a CPU without AVX unless
-	a test the program makes keeps it away, which is not known here. In a
+	a test the program makes keeps it away, which is not known here. Bytes
+	in a switch table or a data island only decode as one: Starfield's five.
+	In a
 	function that holds AVX-512 it has made one: nobody compiles those
 	without, and every mask register move there is a VEX instruction.
 	Finding 402.
@@ -13656,12 +13658,18 @@ def report_left(addresses, instructions):
 		return find
 
 	unentered, code = holding(UNENTERED), holding(CODE_RANGES)
+	islands = data_islands(instructions)
 	tested = {code(row[0]) for row in instructions
 	          if row[1][:1] == b"\x62" and row[2] != "(bad)"} - {None}
-	dead, wide, live = [], [], []
+	data, dead, wide, live = [], [], [], []
 	for address in sorted(addresses):
-		(dead if unentered(address) is not None
+		(data if in_switch_data(address, address + 1)
+		 or in_island(islands, address)
+		 else dead if unentered(address) is not None
 		 else wide if code(address) in tested else live).append(address)
+	if data:
+		print(f"verify: LEFT -- {len(data):,} VEX instruction(s) that are "
+		      f"the bytes of a table or a constant, first 0x{data[0]:x}")
 	if wide:
 		print(f"verify: LEFT -- {len(wide):,} VEX instruction(s) in "
 		      f"functions that hold AVX-512, first 0x{wide[0]:x}")
