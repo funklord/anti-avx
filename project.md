@@ -14252,7 +14252,10 @@ after a `ret` or `jmp`, and a leaf entered at two places is one. That DLL is 1 o
 
 Every figure moves, and the sides come apart: 27.3% for Starfield, 24.0% for `ggml.dll`, 9.3%
 for Stockfish and 8.6% and 6.7% for the fixtures, against 0.19% for nacl64, 0.04% for
-coreclr and none of EOSSDK's 548. The threshold of 2% stays. Medieval Dynasty and
+coreclr and none of EOSSDK's 548. The threshold of 2% stays. Embree 4.5's `embree4.dll` is the case the
+check exists for: 2,530,146 of its 6.6 million instructions are VEX, 38%, all of them behind
+its own CPU dispatch, and none of the 406 functions reached holds one. Rewriting it would take
+some three times Starfield's hour for nothing; it was started and stopped. Medieval Dynasty and
 Satisfactory are no longer installed here and were not measured again.
 
 ### Finding 403 -- a second borrow of the stack in one stub, and a record for the first
