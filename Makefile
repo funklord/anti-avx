@@ -1091,7 +1091,7 @@ PE_NAMES   = aliasing memory branch ymm zerofill unrolled crossblock riprel \
              twostore loopcopy lowwrite zerorun loophead zerochain \
              swallowjmp condbefore rspcopy longpair splat constant constloop \
              mxcsr splatrun splatop extract shadowspill regionlive \
-             tlsspill spanblock regioncarry swallowcall condswallow dataisland repairdrop conservative switchtable switchfar unalignedfixed memsrc varshift lanealias tramp trampnop unitpassstack cmpimm hammock unaligned ripstore reaim fwdhammock fwdspill shadowlea fwdalt rider stackride stackrsp permilmem stackflags stackpass chainstore leafsync closejcc cmpgt rvatable gaprun stubreaim hammockspill fwdborrow swallowicall ehstate spillcall leafcpuid unalignedfma128 unalignedfma213 negated
+             tlsspill spanblock regioncarry swallowcall condswallow dataisland repairdrop conservative switchtable switchfar switchlost unalignedfixed memsrc varshift lanealias tramp trampnop unitpassstack cmpimm hammock unaligned ripstore reaim fwdhammock fwdspill shadowlea fwdalt rider stackride stackrsp permilmem stackflags stackpass chainstore leafsync closejcc cmpgt rvatable gaprun stubreaim hammockspill fwdborrow swallowicall ehstate spillcall leafcpuid unalignedfma128 unalignedfma213 negated
 PE_SOURCES = $(PE_NAMES:%=$(BUILD_DIR)/pe-%.exe)
 PE_LISTINGS= $(PE_NAMES:%=$(BUILD_DIR)/pe-%.asm)
 PE_FIXED   = $(PE_NAMES:%=$(BUILD_DIR)/sse-%.exe)
@@ -1365,6 +1365,10 @@ check-verify: $(PE_FIXED) $(PE_SOURCES) $(PE_LISTINGS)
 		$(BUILD_DIR)/verify-bad-switchbase.log || \
 		{ echo "check-verify: the switchbase control failed, but not"; \
 		  echo "              through the switch-dispatch check"; exit 1; }
+# A dispatch whose table is out of reach is said to be.
+	@grep -q "UNREAD -- 1 jump" $(BUILD_DIR)/verify-switchlost.log || \
+		{ echo "check-verify: switchlost's dispatch went unread and"; \
+		  echo "              nothing said so"; exit 1; }
 # The direct branch targets, looked for in a `.text` eight bytes long: none
 # is there, and until Finding 401 that passed as "all 0".
 	@set -e; \

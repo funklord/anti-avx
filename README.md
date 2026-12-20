@@ -29,7 +29,7 @@ Each objection is specific, and each has an answer in this tree:
   only the stub's entry is patched into the original code.
 - **Jump offsets and jump tables.** Every branch target is recovered from
   the image itself -- relocations, `.pdata`, unwind data, SEH scope tables
-  and 1,795 switch tables -- and nothing a branch can land on is
+  and 1,821 switch tables -- and nothing a branch can land on is
   overwritten.
 - **"Crashes on launch."** The rewritten game is played through Steam
   under Proton on a Xeon X5675, where the unmodified one dies in four

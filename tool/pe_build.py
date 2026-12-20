@@ -5417,6 +5417,20 @@ vals:	.float	30.0, 40.0, 77.0
 """)
 
 
+# **The same dispatch with its table out of reach**: the base comes from
+# memory, so no `lea` says where the table is, and a signed offset is not
+# MSVC's, from the image's base. The tool has to say that it does not know;
+# `check-verify` reads that it does. Finding 405.
+PROGRAMS["switchlost"] = (77, PROGRAMS["switchfar"][1].replace(
+	"leaq	here - 0x1000(%rip), %rcx	/* __ImageBase */",
+	"movq	base(%rip), %rcx").replace(
+	"leaq	here - 0x1000(%rip), %rax", "movq	base(%rip), %rax").replace(
+	"movl	table", "movslq	table").replace("%rax,4), %ecx",
+	                                       "%rax,4), %rcx").replace(
+	"case0:\n	vaddss	%xmm1, %xmm2, %xmm0\n", "case0:\n").replace(
+	"vals:	.float", "	.p2align 3\nbase:	.quad	0x140000000\nvals:	.float"))
+
+
 # Register-source 256-bit arithmetic, which is refused without permanent
 # slots and lowered with them. `vpaddd %ymm1,%ymm2,%ymm2` is the `lanereg`
 # shape: the second source is a REGISTER, so its upper half lives in a slot

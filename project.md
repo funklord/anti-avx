@@ -71,7 +71,7 @@ the README.
 word): three posts from the Steam thread on the startup crash, "Game crashes on
 startup if CPU lacks AVX2 instructions. [Fixed]" (discussion 585056462065333351),
 each linked to its comment, then one line per objection backed by a figure from
-here -- 70.5% in place (Finding 14), 1,795 switch tables, profiles at 3.7 to 6.2%.
+here -- 70.5% in place (Finding 14), 1,821 switch tables (Finding 405), profiles at 3.7 to 6.2%.
 Those figures, and the README's "What it does not do", which carries Finding 381's
 open stack-borrow fault, move with the findings and have to be re-read when they do.
 
@@ -14229,6 +14229,12 @@ logarithm of a block's width, so it is taken as far as three entries in five nam
 instruction. **Too many targets is the safe side**: a wrong one costs a window a neighbour.
 Starfield gains 574 and `rav1e.dll` 3,261, whose VEX goes from 2,639 left to 547, since code
 reached through the tables is now known to be code.
+
+**And a table it cannot find is said**: a jump to an offset joined to a base, with no table
+read for it, is counted by `verify` as UNREAD and `anti-avx` passes that on. Starfield,
+`rav1e.dll`, `lc0.exe`, `ggml-cpu-haswell.dll` and Stockfish have none. The `switchlost`
+fixture has one, its base kept in memory. What this cannot see is a jump whose offset was
+loaded some other way.
 
 Five live sites stay in `rav1e.dll`: four bytes long, targets themselves, with a target or an
 unmovable instruction next and no padding in reach. A window long enough to have five bytes

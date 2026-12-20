@@ -12791,6 +12791,8 @@ OFFSET_LAYOUT = {("movslq", "4"): "<i", ("mov", "4"): "<I",
 # by chance.
 OFFSET_BASES, OFFSET_REACH, OFFSET_SPAN, OFFSET_SHARE = 6, 0x10000, 64, 0.6
 OFFSET_TABLES = True
+# How near its join a jump has to be to be taken for the dispatch itself.
+OFFSET_NEAR = 64
 # The byte table a two-level dispatch reads its case number from first:
 # `movzbl 0xd35718(%rax,%r13,1),%eax`, the image base on either side.
 SWITCH_INDEX = re.compile(r"^(0x[0-9a-f]+)\(%(\w+),%(\w+),1\),%(\w+)$")
@@ -12804,6 +12806,9 @@ SWITCH_BOUND = re.compile(r"^\$(0x[0-9a-f]+),%\w+$")
 # `__ImageBase + 0xd37919e9`. Finding 337.
 SWITCH_DATA = []
 SWITCH_GUARD = True
+# The jumps `switch_targets` saw take a table's offset and found no table
+# for: each may land anywhere, and nothing keeps a window off it there.
+SWITCH_UNREAD = []
 # Whether a stale upper half read by a surviving VEX instruction is
 # repaired. Off by default since 2026-10-13, on the holder's decision: the
 # image is for machines without AVX, where such a reader faults before it
@@ -13283,7 +13288,10 @@ def switch_targets(instructions, binary, starts):
 	# output works as well as five-field `parse_with_comments`.
 	window = deque(maxlen=SWITCH_BACK)
 	# {register: [(address, where)]}: what the latest `lea`s put in each.
-	bases, seen = {}, set()
+	bases, seen = {}, {}
+	# {register: whether a table was found} for the latest offset joined to
+	# its base there.
+	landing = {}
 
 	def entries_of(table, origin, layout):
 		"""(targets, how many lead it without a hole) of an offset table.
@@ -13327,22 +13335,34 @@ def switch_targets(instructions, binary, starts):
 		if join is None:
 			return
 		base_register, register, displacement, layout, extra = join
+		into = (row[3] or "").rpartition("%")[2]
+		landing[into] = row[0], False
 
 		def held(name):
 			return [value for value, where in bases.get(name, ())
 			        if row[0] - where <= OFFSET_REACH]
-		for origin in held(base_register):
+		# MSVC's offsets are from the image's base, and a base that came
+		# back from the stack has no `lea` to say so.
+		image_base = [base] if layout == "<I" else []
+		for origin in held(base_register) + image_base:
 			# Where the table's own register was worked out from the base
 			# rather than loaded, it lies somewhere after the base.
-			for table in {origin} if register == base_register else \
+			for table in {origin} if register == base_register \
+					or origin == base else \
 					held(register) or {origin - displacement}:
 				key = (table + displacement, origin + extra, layout)
-				if key in seen:
+				if key not in seen:
+					seen[key] = None
+					named, lead = entries_of(*key)
+				elif seen[key]:
+					landing[into] = row[0], True
 					continue
-				seen.add(key)
-				named, lead = entries_of(*key)
+				else:
+					continue
 				if len(named) < 2:
 					continue
+				seen[key] = True
+				landing[into] = row[0], True
 				found.update(named)
 				tables.add(key[0])
 				dispatches += 1
@@ -13357,6 +13377,7 @@ def switch_targets(instructions, binary, starts):
 
 	global SWITCH_MERGED
 	SWITCH_DATA.clear()
+	SWITCH_UNREAD.clear()
 	SWITCH_MERGED = ([], [], 0)
 	for row in instructions:
 		window.append(row)
@@ -13380,6 +13401,9 @@ def switch_targets(instructions, binary, starts):
 		if offset is None:
 			table = switch_relative(window)
 			if table is None:
+				where, read = landing.get(operands[2:], (0, True))
+				if not read and 0 < row[0] - where <= OFFSET_NEAR:
+					SWITCH_UNREAD.append(row[0])
 				continue
 			offset, origin, layout = table - base, table, "<i"
 		dispatches += 1
@@ -13732,6 +13756,11 @@ def analysis_context(binary, listing):
 	print(f"collect: {switch_tables:,} switch tables read, "
 	      f"{len(switched):,} targets, {len(fresh):,} of them not already "
 	      f"blocked", file=sys.stderr)
+
+	if SWITCH_UNREAD:
+		print(f"collect: {len(SWITCH_UNREAD):,} jump(s) take an offset from "
+		      f"a table nobody found, so where they land is NOT kept "
+		      f"clear, first 0x{SWITCH_UNREAD[0]:x}", file=sys.stderr)
 
 	return instructions, plain, blocked, sources, switch_tables, len(switched)
 
@@ -22669,6 +22698,10 @@ def verify(original, patched, listing=None):
 	patch_rows, candidates, _stats, _skipped, declined_rows, home = collect(
 		original, listing, context)
 	report_left(after_vex, context[0])
+	if SWITCH_UNREAD:
+		print(f"verify: UNREAD -- {len(SWITCH_UNREAD):,} jump(s) take an "
+		      f"offset from a table nobody found, so nothing kept the "
+		      f"rewrite off where they land, first 0x{SWITCH_UNREAD[0]:x}")
 	if signs_in_image != SIGN_POOL:
 		print(f"verify: FAILED -- the stub section "
 		      f"{'holds' if signs_in_image else 'lacks'} the sign constants "
