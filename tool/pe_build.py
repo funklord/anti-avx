@@ -5358,6 +5358,29 @@ source:	.long 1, 2, 3, 4
 """)
 
 
+# **Constants at addresses sixteen does not divide**, as rav1e's assembly
+# packs its byte shuffles: the operand is fixed, so it was taken for an
+# aligned one, and the legacy form of each of these faults. The first fits
+# in place and may not stay there; the second needs a copy first. Finding
+# 406.
+PROGRAMS["unalignedfixed"] = (77, """
+	.text
+	.globl _start
+_start:
+	subq	$40, %rsp
+	vpxor	%xmm0, %xmm0, %xmm0
+	vpaddd	odd(%rip), %xmm0, %xmm0		/* 30 */
+	vpaddd	odd+4(%rip), %xmm0, %xmm1	/* 30 + 47 */
+	vmovd	%xmm1, %eax
+	addq	$40, %rsp
+	ret
+func_end:
+	.p2align 5
+	.long	0
+odd:	.long	30, 47, 0, 0, 0
+""")
+
+
 # **The dispatch Starfield has 26 of that the matcher did not know**, at
 # 0x1434a5eb8 for one: the load writes over the register its base was in, so
 # the base is loaded again into another. The second case is reached through

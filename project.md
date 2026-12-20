@@ -14190,6 +14190,17 @@ number that is easy to compute is not thereby the number the claim needs.
 **`make check` was green throughout.** Nothing in the suite exercises a borrowing run with a
 clashing passenger, which is why the fixture had to come from outside it.
 
+### Finding 406 -- a constant at a fixed address is not always an aligned one
+
+`rav1e.dll` (0.8.1, the MSVC AVX2 build: Rust, with hand-written assembly) was refused for
+three `pshufb` and `pmaxub` whose constants lie at addresses like `0x1802e3f1c`. Finding 341
+loads an operand first where nothing says it is aligned, and took a fixed address for saying
+so. Compilers align what they place there; the assembly packs its byte shuffles into each
+other. `wants_loading` reads the address: such an operand is loaded with `movups` as any
+other is, and the in-place pass, which knows no addresses, gives those sites up. Fixture
+`unalignedfixed`: 5 with the old tool, which `verify` refused, and 77 now. A 256-bit operand
+at such an address is still only refused by `verify`; none has been met.
+
 ### Finding 405 -- dispatches nobody read, 26 of them Starfield's
 
 **A switch table that is not read is a set of places control arrives at and nothing keeps a

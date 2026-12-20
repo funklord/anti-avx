@@ -2456,12 +2456,13 @@ def lower_vex(address, encoding, operands, mnemonic, at, scratch=None,
 	# there is one, or -- for an operation that commutes exactly and was
 	# going to copy src1 into the destination anyway -- to the destination,
 	# with src1 as the register operand. Finding 341.
-	if inplace.ALIGN_GUARD and inplace.needs_alignment(vex, tail) \
-			and inplace.memory_operand(tail) != "rip":
+	if wants_loading(vex, tail, address, len(encoding)):
 		source = registers_of(vex, tail)[1] if len(registers) == 3 \
 			else None
-		split = unaligned_split(vex, tail, mnemonic, source, body,
-		                        scratch)
+		split = unaligned_split(
+			vex, tail, mnemonic, source, body, scratch,
+			(rip_target(tail, address, len(encoding)), at)
+			if inplace.memory_operand(tail) == "rip" else None)
 		if split is None:
 			if reasons is not None:
 				reasons["lower: an unaligned memory operand and no "
@@ -2615,8 +2616,35 @@ def addressing_bytes(tail):
 	return sib + disp
 
 
-def unaligned_split(vex, tail, mnemonic, source, body, scratch):
+def fixed_unaligned(address, encoding):
+	"""Whether this reads a fixed address legacy SSE would fault on."""
+	vex = inplace.decode_vex(encoding)
+	if vex is None:
+		return False
+	tail = encoding[vex["length"]:]
+	return inplace.memory_operand(tail) == "rip" \
+		and wants_loading(vex, tail, address, len(encoding))
+
+
+def wants_loading(vex, tail, address, length):
+	"""Whether a 128-bit operand has to be loaded with `movups` first.
+
+	Legacy SSE needs it aligned, and either nothing says it is or its fixed
+	address says it is not. Compilers align their constants; rav1e's
+	assembly packs byte shuffles into each other and reads them anywhere.
+	Findings 341 and 406.
+	"""
+	if not inplace.ALIGN_GUARD or not inplace.needs_alignment(vex, tail):
+		return False
+	return inplace.memory_operand(tail) != "rip" \
+		or rip_target(tail, address, length) % 16 != 0
+
+
+def unaligned_split(vex, tail, mnemonic, source, body, scratch, reach=None):
 	"""`movups mem,L` and the operation on L, or None. See `lower_vex`.
+
+	`reach` is `(target, at)` for an operand at a fixed address: what it
+	names and where the first instruction here will stand.
 
 	`body` holds what `lower_vex` has set up so far: nothing, or the
 	`movaps src1,dest` of a three-operand form, whose src1 is `source`
@@ -2633,10 +2661,16 @@ def unaligned_split(vex, tail, mnemonic, source, body, scratch):
 	copied = len(body) > 0
 
 	def load(into):
-		return inplace.sse_encoding(
+		out = inplace.sse_encoding(
 			dict(vex, map=1, pp=0, W=0, R=into >> 3, L=0),
 			bytes([0x10, (tail[1] & 0xC7) | ((into & 7) << 3)])
 			+ addressing)
+		if out is None or reach is None:
+			return out
+		displacement = reach[0] - (reach[1] + len(out))
+		if not -(1 << 31) <= displacement < (1 << 31):
+			return None
+		return out[:-4] + struct.pack("<i", displacement)
 
 	def operate(onto, operand):
 		return inplace.sse_encoding(
@@ -14221,6 +14255,10 @@ def collect(binary, listing, context=None):
 	if SWITCH_GUARD:
 		patches = [patch for patch in patches if not in_switch_data(
 			patch[0], patch[0] + len(patch[1]))]
+	# Nor does it know an address, so it takes every fixed operand for an
+	# aligned one. Finding 406.
+	patches = [patch for patch in patches if not fixed_unaligned(
+		patch[0], patch[1])]
 	# A writer that must clear a slot cannot be patched in place: four
 	# bytes have no room for the clear. See `CLEARING_WRITERS`.
 	if CLEARING_WRITERS:
@@ -14995,11 +15033,8 @@ def collect(binary, listing, context=None):
 		# **And a memory operand legacy SSE needs aligned**, which is loaded
 		# with `movups` into a scratch first. Finding 341.
 		shape = None if integer else inplace.decode_vex(encoding)
-		unaligned = (shape is not None and inplace.ALIGN_GUARD
-		             and inplace.needs_alignment(
-		                 shape, encoding[shape["length"]:])
-		             and inplace.memory_operand(
-		                 encoding[shape["length"]:]) != "rip")
+		unaligned = shape is not None and wants_loading(
+			shape, encoding[shape["length"]:], address, len(encoding))
 		scratch = None
 		if needs_sequence or aliased or unaligned:
 			scratch = scratch_finder.find_scratch(plain, index, scope=scope)
