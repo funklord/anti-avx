@@ -14190,6 +14190,20 @@ number that is easy to compute is not thereby the number the claim needs.
 **`make check` was green throughout.** Nothing in the suite exercises a borrowing run with a
 clashing passenger, which is why the fixture had to come from outside it.
 
+### Finding 404 -- `--check` counted a function once for every jump in it
+
+`--check` called llama.cpp's `llama.dll` an AVX baseline build: 128 of 3,895 functions, 3.3%.
+Its only VEX is six instructions of one vectorised reversal. The walk took every `jmp`
+target for a function, and one inside a function has no `.pdata` row beginning there, so
+it was read as a leaf, 1,024 bytes on into whatever came next, and counted once per jump.
+A target belongs to the row that covers it now, a leaf ends at the next row or at padding
+after a `ret` or `jmp`, and a leaf entered at two places is one. That DLL is 1 of 1,471.
+
+Every figure moves, and the sides come apart: 27.3% for Starfield, 24.0% for `ggml.dll`, 9.3%
+for Stockfish and 8.6% and 6.7% for the fixtures, against 0.19% for nacl64, 0.04% for
+coreclr and none of EOSSDK's 548. The threshold of 2% stays. Medieval Dynasty and
+Satisfactory are no longer installed here and were not measured again.
+
 ### Finding 403 -- a second borrow of the stack in one stub, and a record for the first
 
 `ggml-cpu-haswell.dll`, clang's again, was refused: *17 stub instruction(s) run with a
@@ -14577,7 +14591,7 @@ few dispatch helpers and kernels a direct call happens to reach. Measured:
     EOSSDK (CryoFall)                            0.28%
 
 So the threshold is 2%, about six times from either side; EVERSPACE 2 was not measured
-this way. The first version followed only each function's straight-line prefix, up to
+this way. (Finding 404 counts functions better and moves every figure here.) The first version followed only each function's straight-line prefix, up to
 its first conditional branch, and reported VEX met there: it found Starfield's four, all
 in exported functions, and nothing in the six that run -- **and nothing in the
 `-mavx2` fixture either**, whose C runtime branches within three functions of the

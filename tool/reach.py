@@ -14,17 +14,19 @@ direct-call graph through every function's whole body, and counts the
 functions it reaches that hold VEX. **In a baseline build that is a large
 share of everything reachable; in a dispatching one it is the few
 dispatch helpers and kernels a direct call happens to reach.** Measured on
-2026-12-13, as a share of reached functions:
+2026-12-20, as a share of reached functions:
 
-    Starfield                                   47.6%   needs it
-    mingw -mavx2 fixture, clang -mavx2 fixture   5.3%, 6.1%
-    nacl64 (EXCALIBURIAN!!)                      0.84%  runs without AVX
-    Medieval Dynasty                             0.54%
-    Satisfactory's engine DLL                    0.44%
-    coreclr (CryoFall)                           0.38%
-    EOSSDK (CryoFall)                            0.28%
+    Starfield                                   27.3%   needs it
+    ggml.dll, llama.cpp's AVX2 build            24.0%
+    Stockfish 17, bmi2                           9.3%
+    mingw -mavx2 fixture, clang -mavx2 fixture   8.6%, 6.7%
+    nacl64 (EXCALIBURIAN!!)                      0.19%  runs without AVX
+    llama.dll, beside that ggml.dll              0.07%
+    coreclr (CryoFall)                           0.04%
+    EOSSDK (CryoFall)                            none of 548
 
-so `THRESHOLD` is 2%, about six times from either side. It also reports
+so `THRESHOLD` is 2%, three times from one side and ten from the other.
+It also reports
 VEX met on a straight-line path -- a function's code up to its first
 conditional branch, reached through calls in such code only -- which runs
 whatever the CPU: Starfield has four, in exported functions.
@@ -139,23 +141,48 @@ def reached(path, rows, order):
 	return found, len(seen)
 
 
+def extent(address, starts, ends):
+	"""(begin, end) of the function holding an address.
+
+	Its `.pdata` row where one covers it. A leaf has none: it begins where
+	it was called and runs to the next row, `LEAF_SPAN` bytes at most.
+	"""
+	at = bisect.bisect_right(starts, address)
+	if at and address < ends[at - 1]:
+		return starts[at - 1], ends[at - 1]
+	end = address + LEAF_SPAN
+	return address, min(end, starts[at]) if at < len(starts) else end
+
+
 def share(path, rows, order):
 	"""(functions reached through direct calls, how many hold VEX)."""
 	data = open(path, "rb").read()
 	base = pe_image.headers(data).image_base
-	ends = {base + begin: base + end
-	        for begin, end, _unwind in detour.existing_pdata(data)}
+	spans = sorted({base + begin: base + end for begin, end, _unwind
+	                in detour.existing_pdata(data)}.items())
+	starts = [begin for begin, _end in spans]
+	ends = [end for _begin, end in spans]
 	queue = collections.deque(address for _name, address in roots(data))
-	seen, holding = set(), 0
+	seen, leaves, walked, holding = set(), set(), 0, 0
 	while queue and len(seen) < MAX_FUNCTIONS:
-		function = queue.popleft()
+		# **A jump is as often inside its function as out of it.** Taken
+		# for functions, such targets were read LEAF_SPAN bytes on, into
+		# whatever came next, and counted a function once per jump: 128
+		# with VEX in a DLL whose only VEX is one kernel's six. Finding 404.
+		function, end = extent(queue.popleft(), starts, ends)
 		if function in seen:
 			continue
 		seen.add(function)
-		end = ends.get(function, function + LEAF_SPAN)
-		at, vex_here = bisect.bisect_left(order, function), False
+		at = bisect.bisect_left(starts, function)
+		leaf = at == len(starts) or starts[at] != function
+		at, vex_here, over = bisect.bisect_left(order, function), False, False
 		while at < len(order) and order[at] < end:
 			mnemonic, operands, vex = rows[order[at]]
+			# Padding after a return or a jump: the next leaf is not this
+			# one.
+			if leaf and over and mnemonic in ("int3", "nop", "nopw", "nopl"):
+				break
+			over = mnemonic.startswith(("ret", "jmp"))
 			if vex and mnemonic.startswith("v") \
 					and mnemonic != "vzeroupper":
 				vex_here = True
@@ -164,8 +191,14 @@ def share(path, rows, order):
 					and target.startswith("0x"):
 				queue.append(int(target, 16))
 			at += 1
+		# Entered at two places, a leaf still ends at one.
+		if leaf:
+			if at in leaves:
+				continue
+			leaves.add(at)
+		walked += 1
 		holding += vex_here
-	return len(seen), holding
+	return walked, holding
 
 
 def main(argv):
