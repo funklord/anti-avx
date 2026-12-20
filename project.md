@@ -14190,6 +14190,32 @@ number that is easy to compute is not thereby the number the claim needs.
 **`make check` was green throughout.** Nothing in the suite exercises a borrowing run with a
 clashing passenger, which is why the fixture had to come from outside it.
 
+### Finding 402 -- clang's padding is `nop`, and what is left is said
+
+**llama.cpp's clang-built DLLs of release b13548** (`ggml-cpu-*.dll`, one for each
+processor, 2026-12-20) kept four to 64 VEX each, passed `verify`, and were handed over
+with *99.9%*. Four of those were the head of a live loop.
+
+**A loop entered in its middle begins after a `jmp` and up to fifteen bytes of `nop`.**
+The head is a four-byte zeroing, `0x1801125c0`, whose upper half has to be cleared in its
+slot too, because the next instruction is entered from elsewhere with that half full. So
+it needs a stub, cannot widen over that target, and cannot widen back, being one itself.
+The jump through padding of Finding 331 is made for this, and looked for `int3` outside
+functions: MSVC's padding. `nop_slots` offers a run of five or more bytes of `nop` too,
+where an unconditional transfer comes before it and nothing names an address in it, so
+nothing runs it; the row after must be a target, or a window could widen back over the
+same bytes. The run is cleared to `int3` before the jump goes in. `verify` asks that each
+slot holds the jump to its own window's stub, which nothing had asked. Fixture `trampnop`:
+29 without it, 77 with. `ggml-cpu-piledriver.dll` goes 50,417 -> 0.
+
+**The rest is dead**: 26 in the `sandybridge` build and 60 in the `ivybridge`, all in
+functions no call, jump, `lea`, relocation, export, table or unwind record names, kept by
+the compiler for linkage alone. They stay: an address nothing names is as likely to be data.
+
+**And `verify` says which is which now**, and `anti-avx` passes it on: how many are in code
+nothing refers to, and how many fault on a CPU without AVX unless the program tests first,
+by address. A share of 99.9% answered neither.
+
 ### Finding 401 -- the first MSVC program nobody here had seen, and a check that had gone blind
 
 **llama.cpp's own AVX2 build for Windows was rewritten on 2026-12-20**, `ggml.dll` of

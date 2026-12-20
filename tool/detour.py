@@ -13382,6 +13382,35 @@ def upper_half_sources(mnemonic, operands):
 	return sources
 
 
+# The chunks of `.text` nothing in the image enters, filled by `collect` and
+# read by `report_left`.
+UNENTERED = []
+
+
+def report_left(addresses):
+	"""Say where the VEX instructions still in `.text` are.
+
+	**A count is not an answer**: 30 left of 50,289 was printed as 99.9%
+	over a loop that would have died on its first turn. What nothing in the
+	image enters cannot run; anything else dies on a CPU without AVX unless
+	a test the program makes keeps it away, which is not known here.
+	Finding 402.
+	"""
+	starts = [low for low, _high in UNENTERED]
+	dead, live = [], []
+	for address in sorted(addresses):
+		k = bisect.bisect_right(starts, address) - 1
+		(dead if k >= 0 and address < UNENTERED[k][1] else live).append(address)
+	if dead:
+		print(f"verify: LEFT -- {len(dead):,} VEX instruction(s) in code "
+		      f"nothing in the image refers to, first 0x{dead[0]:x}")
+	if live:
+		shown = ", ".join(f"0x{one:x}" for one in live[:6])
+		print(f"verify: LEFT -- {len(live):,} VEX instruction(s) that fault "
+		      f"on a CPU without AVX unless the program tests for it first: "
+		      f"{shown}{', ...' if len(live) > 6 else ''}")
+
+
 def analysis_context(binary, listing):
 	"""(instructions, plain, blocked, sources) -- the walk's shared inputs.
 
@@ -13532,6 +13561,7 @@ def in_island(islands, address):
 
 
 TRAMPOLINE_RULE = True
+NOP_SLOT_RULE = True
 
 
 def trampoline_slots(binary, ranges, islands, blocked):
@@ -13560,6 +13590,49 @@ def trampoline_slots(binary, ranges, islands, blocked):
 		if any(address in blocked for address in range(low, high)):
 			continue
 		out.append([low, high, low])
+	return out
+
+
+# The `nop` runs `nop_slots` offers, {start: its [start, end, next]}: for
+# `apply` to clear the rest of a run it wrote a jump into, and so that a
+# hammock reaching back over one and a slot in it are never both placed.
+NOP_RUNS = {}
+
+
+def nop_slots(instructions, islands, blocked):
+	"""`[start, end, next]` for every `nop` run of 5+ bytes nothing runs.
+
+	**clang aligns with `nop` where MSVC writes `int3`**, inside a function
+	as well as after one: a loop entered in its middle begins after a `jmp`
+	and up to fifteen bytes of `nop`. Nothing falls into those, the row
+	before them being an unconditional transfer, and nothing jumps to them,
+	none being a target, so they are padding wherever they lie.
+
+	The row after has to be a target, as it is if it is ever run. Otherwise
+	a window could widen back over the run's last `nop`, and the two would
+	write the same bytes. Finding 402.
+	"""
+	NOP_RUNS.clear()
+	out, k = [], 1
+	while k < len(instructions):
+		first = k
+		low = end = instructions[k][0]
+		while k < len(instructions) and instructions[k][0] == end \
+				and outside.pads(instructions[k][1], instructions[k][2]):
+			end += len(instructions[k][1])
+			k += 1
+		if k == first:
+			k += 1
+			continue
+		before = instructions[first - 1]
+		if end - low < 5 or before[0] + len(before[1]) != low \
+				or before[2] not in outside.TERMINATORS \
+				or end not in blocked \
+				or any(address in blocked for address in range(low, end)) \
+				or in_island(islands, low) or in_island(islands, end - 1):
+			continue
+		NOP_RUNS[low] = [low, end, low]
+		out.append(NOP_RUNS[low])
 	return out
 
 
@@ -13792,6 +13865,10 @@ def hammock_window(instructions, plain, index, blocked, sources, scope,
 		if address - before[0] > HAMMOCK_REACH:
 			return None, "the branches in are out of reach"
 		first -= 1
+	runs = [NOP_RUNS[row[0]] for row in instructions[first:index]
+	        if row[0] in NOP_RUNS]
+	if any(run[2] != run[0] for run in runs):
+		return None, "padding it would swallow holds another site's slot"
 	preceding = []
 	probe = {target: address for target in inside}
 	for k in range(first, index):
@@ -13809,6 +13886,8 @@ def hammock_window(instructions, plain, index, blocked, sources, scope,
 		if moved_instruction(passenger, at, at, internal=probe) is None:
 			return None, "an instruction it would swallow will not move"
 		preceding.append(passenger)
+	for run in runs:
+		run[2] = run[1]		# no slot for anybody after this
 	HAMMOCK_REAIM[start] = outer
 	return preceding, frozenset(inside)
 
@@ -13902,6 +13981,7 @@ def collect(binary, listing, context=None):
 			entries |= tabled
 	ranges = sorted(described + outside.leaf_ranges(plain, described, blocked,
 	                                                entries, data))
+	UNENTERED[:] = outside.unentered(plain, described, blocked, entries, data)
 	# What each function never touches, for the sites the forward scan
 	# cannot get past. Computed once; it is a pass over the whole listing.
 	scope = scratch_finder.function_scope(plain, ranges,
@@ -13961,7 +14041,9 @@ def collect(binary, listing, context=None):
 	skipped = Counter()
 	declined = {}
 	islands = data_islands(instructions)
-	slots = trampoline_slots(binary, ranges, islands, blocked)
+	slots = sorted(trampoline_slots(binary, ranges, islands, blocked)
+	               + (nop_slots(instructions, islands, blocked)
+	                  if NOP_SLOT_RULE else []))
 	UNIT_SLOTS[:] = slots
 	for index, (address, encoding, mnemonic, operands,
 	            _comment) in enumerate(instructions):
@@ -21379,6 +21461,14 @@ def apply_all(binary, listing, output):
 		print(f"apply: {unresolved:,} upper-half source(s) the walk could "
 		      f"not resolve, which this cannot speak for")
 
+	# **A run of `nop` a slot is taken from becomes `int3` first**: the jump
+	# lands on top of a multi-byte one, and what is left of it would be read
+	# as the start of an instruction. Nothing runs either. Finding 402.
+	taken = {TRAMPOLINE[site] for site, window, *_rest in placed if window < 5}
+	for low, high, _next in NOP_RUNS.values():
+		if any(address in taken for address in range(low, high - 4)):
+			there = raddr + (low - vaddr)
+			data[there:there + high - low] = b"\xcc" * (high - low)
 	for site, window, stub_address, _length, _prologue in placed:
 		offset = raddr + (site - vaddr)
 		if window < 5:
@@ -22285,6 +22375,7 @@ def verify(original, patched, listing=None):
 	signs_in_image = SIGN_POOL
 	patch_rows, candidates, _stats, _skipped, declined_rows, home = collect(
 		original, listing, context)
+	report_left(after_vex)
 	if signs_in_image != SIGN_POOL:
 		print(f"verify: FAILED -- the stub section "
 		      f"{'holds' if signs_in_image else 'lacks'} the sign constants "
@@ -22445,16 +22536,34 @@ def verify(original, patched, listing=None):
 	# **And the padding a trampoline wrote its `jmp rel32` into**: five
 	# one-byte `int3`s become one instruction, so four boundaries go, by
 	# design and only where a short window was placed. Finding 331.
+	#
+	# **The slot itself is asked after whether or not a boundary went**: it
+	# has to hold the jump to its own window's stub, which a window placed
+	# over the same padding would have written across. Finding 402.
+	slots_held = {window_at: (TRAMPOLINE[window_at], stub_at)
+	              for window_at, window_len, stub_at, *_rest in placed
+	              if window_len < 5 and window_at in TRAMPOLINE}
+	astray = sorted(
+		slot for slot, stub_at in slots_held.values()
+		if after_text[slot - tv] != 0xE9 or slot + 5 + int.from_bytes(
+			after_text[slot - tv + 1:slot - tv + 5], "little",
+			signed=True) != stub_at)
+	if astray:
+		print(f"verify: FAILED -- {len(astray):,} padding slot(s) do not hold "
+		      f"the jump to their window's stub, first 0x{astray[0]:x}",
+		      file=sys.stderr)
+		problems += 1
+	elif slots_held:
+		print(f"verify: each of {len(slots_held):,} padding slot(s) holds the "
+		      f"jump to its own window's stub")
 	if unexplained:
 		written = set()
-		for window_at, window_len, *_rest in placed:
-			if window_len < 5 and window_at in TRAMPOLINE:
-				slot = TRAMPOLINE[window_at]
-				written.update(range(slot + 1, slot + 5))
+		for slot, _stub_at in slots_held.values():
+			written.update(range(slot + 1, slot + 5))
 		inside_slot = unexplained & written
 		if inside_slot:
 			print(f"verify: {len(inside_slot):,} lost boundary/ies are "
-			      f"inside the int3 padding a trampoline's jump was "
+			      f"inside the padding a trampoline's jump was "
 			      f"written into")
 			unexplained = unexplained - inside_slot
 	if unexplained:

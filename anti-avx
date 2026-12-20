@@ -326,7 +326,7 @@ def main(argv):
 				output.unlink(missing_ok=True)
 				return fail(f"verification failed, so {output} was removed")
 			for line in (work / "verify.log").read_text().splitlines():
-				if line.startswith("verify: VEX in .text"):
+				if line.startswith(("verify: VEX in .text", "verify: LEFT")):
 					print("anti-avx: " + line[len("verify: "):])
 		for mnemonic, count in sorted(left_alone(output).items()):
 			print(f"anti-avx: left alone: {count} {mnemonic} -- "

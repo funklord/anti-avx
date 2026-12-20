@@ -448,6 +448,20 @@ def control():
 				f"means anything.")
 
 
+def unentered(instructions, ranges, known, entries=None, data=None):
+	"""(start, end) of every chunk outside .pdata that nothing enters.
+
+	No call, jump, `lea`, relocation, table or unwind record names its first
+	instruction, so either it never runs or it is data: a function kept for
+	linkage alone, which clang leaves in a DLL. Finding 402.
+	"""
+	return sorted((chunk[0], chunk[1])
+	              for chunk in split_refused(
+	                  instructions, chunks(instructions, ranges, data), known,
+	                  entries)
+	              if classify(chunk, known)[0].startswith("uncalled"))
+
+
 def leaf_ranges(instructions, ranges, known, entries=None, data=None):
 	"""(start, end) of every chunk outside .pdata that is provably code.
 

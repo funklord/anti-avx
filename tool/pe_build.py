@@ -6604,6 +6604,49 @@ vals:	.float	30.0, 47.0
 """)
 
 
+# **The same with clang's padding**, ggml-cpu's 0x1801125c0: a loop head
+# after a `jmp` and eleven bytes of `nop`, which nothing falls into. It is
+# a zeroing whose stub must clear the upper half's slot too, because the
+# instruction after it is entered elsewhere with that half full; it is
+# entered from below itself, so no window reaches back over it. The `nop`
+# is the only padding in reach: what follows the function is `ud2`, past
+# the 127 bytes a `jmp rel8` covers.
+#
+# 30 + 47, and 5 more were the upper half not cleared. Finding 402.
+PROGRAMS["trampnop"] = (77, """
+	.text
+	.globl _start
+_start:
+	subq	$40, %rsp
+	leaq	vals(%rip), %rsi
+	movss	(%rsi), %xmm1		/* 30.0 */
+	movss	4(%rsi), %xmm2		/* 47.0 */
+	vmovups	(%rsi), %ymm0
+	xorl	%edx, %edx
+	jmp	test
+	.byte	0x66, 0x66, 0x2e, 0x0f, 0x1f, 0x84, 0, 0, 0, 0, 0
+site:
+	vxorps	%xmm0, %xmm0, %xmm0	/* four bytes, two halves to clear */
+next:
+	vextractf128 $1, %ymm0, %xmm3
+	addss	%xmm1, %xmm2
+	addss	%xmm3, %xmm2
+	cvttss2si %xmm2, %eax
+	jmp	done
+test:
+	incl	%edx
+	jz	next			/* not taken; names `next` a target */
+	jmp	site
+done:
+	addq	$40, %rsp
+	ret
+func_end:
+	.fill	100, 2, 0x0b0f
+	.balign	32, 0xcc
+vals:	.float	30.0, 47.0, 0, 0, 5.0, 0, 0, 0
+""")
+
+
 # **The same shape for a 256-bit load**, Starfield's 0x142a059a7: a
 # four-byte `vmovups (%rcx),%ymm0` after a `je`, whose next instruction
 # begins a chained unwind fragment. `ymm_run` stops at that start and the
@@ -6703,7 +6746,7 @@ after:
 	addq	$40, %rsp
 	ret
 func_end:
-	.p2align 5
+	.p2align 5, 0xf4		/* `hlt`: no padding for a slot (Finding 402) */
 source:	.long 0, 0, 0, 0
 	.long 0, 0, 0, 0
 	.long 70, 0, 0, 0
