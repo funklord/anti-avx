@@ -13398,25 +13398,41 @@ def upper_half_sources(mnemonic, operands):
 	return sources
 
 
-# The chunks of `.text` nothing in the image enters, filled by `collect` and
-# read by `report_left`.
+# The chunks of `.text` nothing in the image enters, and those known to be
+# code, filled by `collect` and read by `report_left`.
 UNENTERED = []
+CODE_RANGES = []
 
 
-def report_left(addresses):
+def report_left(addresses, instructions):
 	"""Say where the VEX instructions still in `.text` are.
 
 	**A count is not an answer**: 30 left of 50,289 was printed as 99.9%
 	over a loop that would have died on its first turn. What nothing in the
 	image enters cannot run; anything else dies on a CPU without AVX unless
-	a test the program makes keeps it away, which is not known here.
+	a test the program makes keeps it away, which is not known here. In a
+	function that holds AVX-512 it has made one: nobody compiles those
+	without, and every mask register move there is a VEX instruction.
 	Finding 402.
 	"""
-	starts = [low for low, _high in UNENTERED]
-	dead, live = [], []
+	def holding(ranges):
+		starts = [low for low, _high in ranges]
+
+		def find(address):
+			k = bisect.bisect_right(starts, address) - 1
+			return k if k >= 0 and address < ranges[k][1] else None
+		return find
+
+	unentered, code = holding(UNENTERED), holding(CODE_RANGES)
+	tested = {code(row[0]) for row in instructions
+	          if row[1][:1] == b"\x62" and row[2] != "(bad)"} - {None}
+	dead, wide, live = [], [], []
 	for address in sorted(addresses):
-		k = bisect.bisect_right(starts, address) - 1
-		(dead if k >= 0 and address < UNENTERED[k][1] else live).append(address)
+		(dead if unentered(address) is not None
+		 else wide if code(address) in tested else live).append(address)
+	if wide:
+		print(f"verify: LEFT -- {len(wide):,} VEX instruction(s) in "
+		      f"functions that hold AVX-512, first 0x{wide[0]:x}")
 	if dead:
 		print(f"verify: LEFT -- {len(dead):,} VEX instruction(s) in code "
 		      f"nothing in the image refers to, first 0x{dead[0]:x}")
@@ -13997,6 +14013,7 @@ def collect(binary, listing, context=None):
 			entries |= tabled
 	ranges = sorted(described + outside.leaf_ranges(plain, described, blocked,
 	                                                entries, data))
+	CODE_RANGES[:] = ranges
 	UNENTERED[:] = outside.unentered(plain, described, blocked, entries, data)
 	# What each function never touches, for the sites the forward scan
 	# cannot get past. Computed once; it is a pass over the whole listing.
@@ -22406,7 +22423,7 @@ def verify(original, patched, listing=None):
 	signs_in_image = SIGN_POOL
 	patch_rows, candidates, _stats, _skipped, declined_rows, home = collect(
 		original, listing, context)
-	report_left(after_vex)
+	report_left(after_vex, context[0])
 	if signs_in_image != SIGN_POOL:
 		print(f"verify: FAILED -- the stub section "
 		      f"{'holds' if signs_in_image else 'lacks'} the sign constants "

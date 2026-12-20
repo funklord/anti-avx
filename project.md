@@ -14215,6 +14215,7 @@ in the second would have been unwound sixteen bytes out. `STUB_BRACKETS` keeps e
 passenger's borrow, and each gets a record; a passenger that would borrow inside another
 borrow is refused, two being thirty-two bytes and nothing saying so. Fixture
 `unitpassstack`: 77 either way, and `verify` refuses the one built without it.
+The DLL is 65,705 -> 54 and passes, the 54 in code nothing refers to.
 
 ### Finding 402 -- clang's padding is `nop`, and what is left is said
 
@@ -14241,6 +14242,12 @@ the compiler for linkage alone. They stay: an address nothing names is as likely
 **And `verify` says which is which now**, and `anti-avx` passes it on: how many are in code
 nothing refers to, and how many fault on a CPU without AVX unless the program tests first,
 by address. A share of 99.9% answered neither.
+
+**Leela Chess Zero's `lc0.exe` is what that is for** (v0.32.1, MSVC with ISPC kernels):
+13,569 -> 7,815 and not one of them reachable without AVX-512. 7,633 are in the masked copies
+ISPC emits beside each exported kernel, which nothing refers to -- neither the code nor any
+byte of the file names `0x140024e70` -- and 182 move mask registers in AVX-512 functions. So
+the two are told apart as well: a function that holds AVX-512 has been tested for.
 
 ### Finding 401 -- the first MSVC program nobody here had seen, and a check that had gone blind
 
