@@ -195,9 +195,7 @@ def function_table(data):
 	that is what the loader reads. In table order and with the empty rows
 	left in, for `verify` to judge; `functions` is the usual reading.
 
-	**Unpacked in bulk**: 236,427 rows take 4.4 s through a view each and
-	0.2 s this way. `runtime_function` still says what a row is -- its
-	size, and its fields by the first row read both ways.
+	Read as a table, not a view to a row: Starfield's has 236,427.
 	"""
 	rva, size = headers(data).directory(EXCEPTION_DIRECTORY)
 	at = offset(data, rva) if rva and size else None
@@ -205,12 +203,9 @@ def function_table(data):
 		return []
 	width = pe.runtime_function.SIZE_BYTES
 	blob = bytes(data[at:at + size // width * width])
-	rows = list(struct.iter_unpack("<III", blob[:len(blob) // width * width]))
-	if rows:
-		row = pe.runtime_function.at(pe.Message(blob))
-		assert (row.begin, row.end, row.unwind) == rows[0], \
-			"a RUNTIME_FUNCTION is not three dwords"
-	return rows
+	whole_rows = blob[:len(blob) // width * width]
+	message = pe.Message(whole_rows)
+	return pe.function_rows.at(message, 0, len(whole_rows)).all_table()
 
 
 def functions(data):

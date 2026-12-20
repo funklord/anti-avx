@@ -143,6 +143,11 @@ struct relocations {
 	relocation_block  blocks[remaining];
 }
 
+// `.pdata`: a row to each function, to the directory's stated size.
+struct function_rows {
+	runtime_function  all[remaining];
+}
+
 // Nothing runs backwards: an end before its begin names no function.
 when runtime_function.end <= runtime_function.begin
 	refuse empty_function "a runtime function ends where it begins or before";

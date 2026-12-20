@@ -14473,9 +14473,11 @@ virtual one; harmless, as it took the larger of the two. And `rva_to_offset` ans
 address in a section's zero fill with the next section's bytes; it answers None now. No
 image measured asks for one.
 
-**Headers go through situ's views; long tables are unpacked in bulk.** Starfield's
-236,427 `.pdata` rows take 4.4 s through a view each and 0.2 s with `iter_unpack`, so
-`function_table` does the second and checks the first row against the view. `headers` is
+**Headers go through situ's views, and `.pdata` through its table call.** Starfield's
+236,427 rows take 4.4 s through a view each and 0.26 s as `function_rows`' `all_table()`,
+which situ has had since 1.06; until 2026-12-20 they were unpacked by hand here. Generated
+by situ 1.08 the reader gives what 1.04's gave: headers, `.pdata`, unwind records and
+relocations of 1,165 distinct images agree, 466 of them refused by both. `headers` is
 cached on the header's bytes, so an edited image is read again.
 
 **What it does not cover** is what the schema does not: FuncInfo3 and FuncInfo4, import
