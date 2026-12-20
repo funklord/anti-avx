@@ -104,7 +104,10 @@ print exactly what their SSE builds print, so the tool is also held to real
 compiler output it did not see written. Those programs, and SQLite and
 Eigen built for Haswell, have been run on Windows 11 as well as wine;
 `make windows-kit` makes a folder that repeats it, exceptions raised
-inside rewritten code included, on any Windows machine. A structural verifier re-derives every detour from the finished
+inside rewritten code included, on any Windows machine. Release builds
+nobody here compiled -- llama.cpp's MSVC and clang DLLs, Stockfish 17,
+rav1e and Leela Chess Zero -- are rewritten and pass the verifier,
+which they first did not; they have not been run yet. A structural verifier re-derives every detour from the finished
 image.
 
 **What it does not do.** FMA becomes a multiply and an add, which rounds
