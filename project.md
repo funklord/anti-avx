@@ -14227,8 +14227,9 @@ within 64 KB, because LLVM lifts it out of loops; a table found through a second
 assembly's are, is looked for at the base. A table may have holes, indexed as it is by the
 logarithm of a block's width, so it is taken as far as three entries in five name an
 instruction. **Too many targets is the safe side**: a wrong one costs a window a neighbour.
-Starfield gains 574 and `rav1e.dll` 3,261, whose VEX goes from 2,639 left to 547, since code
-reached through the tables is now known to be code.
+Starfield gains 485, and its build comes out byte for byte the one of 2026-12-17.
+`rav1e.dll` gains 1,950 and goes from 2,639 VEX left to 547, since code reached through the
+tables is now known to be code.
 
 **And a table it cannot find is said**: a jump to an offset joined to a base, with no table
 read for it, is counted by `verify` as UNREAD and `anti-avx` passes that on. Starfield,

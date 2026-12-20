@@ -13392,6 +13392,11 @@ def switch_targets(instructions, binary, starts):
 				         if one[0] != value]
 				bases[match.group(2)] = known[1 - OFFSET_BASES:] \
 					+ [(value, row[0])]
+		if mnemonic == "call" and operands.startswith("*%"):
+			# x86inc's assembly calls through its tables as well.
+			where, read = landing.get(operands[2:], (0, True))
+			if not read and 0 < row[0] - where <= OFFSET_NEAR:
+				SWITCH_UNREAD.append(row[0])
 		if mnemonic != "jmp" or not operands.startswith("*%"):
 			continue
 		offset = switch_dispatch(window)
