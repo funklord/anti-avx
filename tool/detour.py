@@ -12800,8 +12800,12 @@ def rva_table_entries(binary):
 			found.update(base + one for one in run if one not in starts)
 		run = []
 	return found
-# The rows `switch_data_rows` turned to `(bad)`, which `data_islands` keeps
-# out of its clustering and adds back as the exact table spans.
+# The rows of a switch table, whether `switch_data_rows` turned them to
+# `(bad)` or objdump had, which `data_islands` keeps out of its clustering
+# and adds back as the exact table spans. With objdump's own left in, two
+# tables near each other were one island and the code between them data: a
+# byte table of case numbers is mostly `06`, which is no instruction.
+# Finding 401.
 SWITCH_TURNED = set()
 
 
@@ -13053,8 +13057,9 @@ def switch_data_rows(instructions, plain):
 			k -= 1
 		while k < len(instructions) and instructions[k][0] < high:
 			row = instructions[k]
+			# One objdump refused is the table's as much as one turned.
+			SWITCH_TURNED.add(row[0])
 			if row[2] != "(bad)":
-				SWITCH_TURNED.add(row[0])
 				instructions[k] = (row[0], row[1], "(bad)", "", None)
 				plain[k] = (row[0], row[1], "(bad)", "")
 				turned += 1
@@ -17827,6 +17832,35 @@ def rescue_selftest():
 	return failures
 
 
+def switch_island_selftest():
+	"""Two tables with code between them are two islands. Failures, or 0.
+
+	Each has a byte objdump refuses and one it decodes, so that neither a
+	turned row nor one that came refused may join the clustering.
+	"""
+	rows = [(0x100, b"\x1d\x67\x02\x00\xd8", "sbb", "$0xd8000267,%eax", None),
+	        (0x105, b"\x06", "(bad)", "", None),
+	        (0x106, b"\xc5\xf8\x57\xc0", "vxorps", "%xmm0,%xmm0,%xmm0", None),
+	        (0x10a, b"\x06", "(bad)", "", None),
+	        (0x10b, b"\x02\x03", "add", "(%rbx),%al", None),
+	        (0x10d, b"\xc3", "ret", "", None)]
+	tables = [(0x100, 0x106), (0x10a, 0x10d)]
+	held = list(SWITCH_DATA), set(SWITCH_TURNED)
+	SWITCH_DATA[:] = tables
+	try:
+		switch_data_rows(rows, [row[:4] for row in rows])
+		got = [tuple(span) for span in data_islands(rows)]
+	finally:
+		SWITCH_DATA[:] = held[0]
+		SWITCH_TURNED.clear()
+		SWITCH_TURNED.update(held[1])
+	if got == tables:
+		return 0
+	print(f"selftest: two switch tables and the code between them gave the "
+	      f"islands {got}, want {tables}", file=sys.stderr)
+	return 1
+
+
 def switch_selftest():
 	"""Prove the dispatch matcher reads the table address. Failures, or 0.
 
@@ -17861,6 +17895,7 @@ def switch_selftest():
 			print(f"selftest: {what}: switch_index gave {got}, want "
 			      f"{expected}", file=sys.stderr)
 			failures += 1
+	failures += switch_island_selftest()
 	if not failures:
 		print(f"selftest: {len(SWITCH_CASES)} switch dispatches, "
 		      f"{len(SWITCH_RELATIVE_CASES)} table-relative ones and "
@@ -19005,7 +19040,7 @@ ISLAND_GAP = 256
 # Sabotage kinds that break the COLLECTOR rather than an image, so an
 # unchanged output is correct for them and an error for everything else.
 CODE_KINDS = ("badrow", "staleupper", "conservative", "switchbase",
-              "callbackslot", "negation")
+              "callbackslot", "negation", "textsize")
 
 # **Controls for the checks no broken IMAGE can express.** `sabotage`
 # corrupts an artifact, which is enough for a check that reads bytes: the
@@ -19055,6 +19090,7 @@ SABOTAGE = {
 	"staleupper": "the repair withholds what would ship a stale upper half",
 	"conservative": "a conservative candidate keeps its VEX form",
 	"switchbase": "a recognised switch dispatch resolves its table",
+	"textsize": "the direct branch targets are looked for in .text",
 	"teb": "a block borrows the callee home space, not the TEB",
 	"tebconst": "the callback fills in every TEB scratch displacement",
 	"indexconst": "the index callback fills every placeholder in",
@@ -22153,11 +22189,12 @@ def verify(original, patched, listing=None):
 		else:
 			rest, k = new_relocations[len(old_relocations):], 0
 			while k < len(rest) and why is None:
-				page, size = struct.unpack_from("<II", rest, k)
-				if size < 8 or k + size > len(rest):
+				# Not `size`, which is `.text`'s here and is read below.
+				page, length = struct.unpack_from("<II", rest, k)
+				if length < 8 or k + length > len(rest):
 					why = "an added block is malformed"
 					break
-				for e in struct.unpack_from(f"<{(size - 8) // 2}H", rest,
+				for e in struct.unpack_from(f"<{(length - 8) // 2}H", rest,
 				                            k + 8):
 					kind, target = e >> 12, page + (e & 0xFFF)
 					if kind == IMAGE_REL_BASED_DIR64 and target < end_a \
@@ -22166,7 +22203,7 @@ def verify(original, patched, listing=None):
 						       f"inside the original image")
 					elif kind not in (0, IMAGE_REL_BASED_DIR64):
 						why = f"an added entry has type {kind}"
-				k += size
+				k += length
 		if why:
 			print(f"verify: FAILED -- base relocations changed, and {why}",
 			      file=sys.stderr)
@@ -22541,10 +22578,22 @@ def verify(original, patched, listing=None):
 	# The filter needs no oracle and keeps the check independent: a target
 	# that was not an instruction boundary in the ORIGINAL cannot have been a
 	# real one, and a real target always was.
+	if CODE_SABOTAGE == "textsize":
+		size = 8		# what the relocation walk left in it
 	inside = {a for a in named
 	          if vaddr <= a < vaddr + size and a in before_bounds}
 	broken = inside - after_bounds - held
-	if broken:
+	# **Branches to instructions and none of them in `.text` is this check
+	# looking in the wrong place**, not an image with nothing to check. It
+	# was, for every image whose relocations grew, while it said "all 0".
+	# Finding 401.
+	if not inside and named & before_bounds:
+		print(f"verify: FAILED -- {len(named & before_bounds):,} direct "
+		      f"branch targets begin an instruction and none is taken to "
+		      f"be in .text, so the check inspected nothing",
+		      file=sys.stderr)
+		problems += 1
+	elif broken:
 		print(f"verify: FAILED -- {len(broken):,} direct branch targets no "
 		      f"longer begin an instruction", file=sys.stderr)
 		for address in sorted(broken)[:8]:

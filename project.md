@@ -14190,6 +14190,37 @@ number that is easy to compute is not thereby the number the claim needs.
 **`make check` was green throughout.** Nothing in the suite exercises a borrowing run with a
 clashing passenger, which is why the fixture had to come from outside it.
 
+### Finding 401 -- the first MSVC program nobody here had seen, and a check that had gone blind
+
+**llama.cpp's own AVX2 build for Windows was rewritten on 2026-12-20**, `ggml.dll` of
+release b4000: MSVC 14.29, 25,566 VEX, 17.5% of its instructions, all of them reached.
+`verify` refused it, and reading why found two faults, both older than it.
+
+**Code between two switch tables was taken for data.** A table is an island over its own
+bytes and nothing more (Finding 337), which `switch_data_rows` arranged by noting the rows
+it turned to `(bad)` -- and not those objdump had refused already. A byte table of case
+numbers is mostly `06`, which is no 64-bit instruction, so wherever two such tables lay
+within 256 bytes the code between them was clustered in with them. The in-place patches
+there were made and `verify` refused the image; the sites that needed a detour were left
+as VEX, four of them, which would have been a crash had anybody overruled it. The note is
+taken of every row in a table now. `ggml.dll`: 25,566 -> 0, and `verify` passes. Starfield
+had 78 such joins and not one VEX instruction in them, so its build is the same.
+
+**And `verify` had stopped looking at branch targets wherever the relocations grew.** The
+loop walking an added relocation block (Findings 386 and 387) unpacked its length into
+`size`, which is `.text`'s size in that function, so the two checks below it looked for
+targets in the first dozen bytes: *all 0 direct branch targets still begin an instruction*,
+and the same of the switch targets. It held for every image that needed relocations of
+its own for the TLS block, which is a DLL, or a program, without a template. The check
+that no target lies inside a placed window reads no size and went on working, so this
+hid one of two witnesses rather than both. With the name mended `ggml.dll` has 8,570
+direct targets and 540 switch targets, all intact. The check now fails when branches name
+instructions and it finds none of them in `.text`; the `textsize` control holds it to that.
+
+**Stockfish 17's Windows builds go through whole**: the `bmi2` one 3,956 -> 0 and the `avx2`
+one 3,794 -> 0, both passing `verify`. None of these has been RUN: what is proved is the
+structure of the images, not their answers.
+
 ### Finding 400 -- Windows unwinds a stub as wine does; an empty section it does not load
 
 **`make windows-kit` passes on Windows 11, all eleven.** A fault inside a stub reaches the

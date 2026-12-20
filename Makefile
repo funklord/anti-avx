@@ -1365,6 +1365,22 @@ check-verify: $(PE_FIXED) $(PE_SOURCES) $(PE_LISTINGS)
 		$(BUILD_DIR)/verify-bad-switchbase.log || \
 		{ echo "check-verify: the switchbase control failed, but not"; \
 		  echo "              through the switch-dispatch check"; exit 1; }
+# The direct branch targets, looked for in a `.text` eight bytes long: none
+# is there, and until Finding 401 that passed as "all 0".
+	@set -e; \
+	if ANTI_AVX_SABOTAGE=textsize timeout 300 $(PYTHON) tool/detour.py \
+		verify $(BUILD_DIR)/pe-leafcpuid.exe \
+		$(BUILD_DIR)/sse-leafcpuid.exe \
+		$(BUILD_DIR)/pe-leafcpuid.asm \
+		> $(BUILD_DIR)/verify-bad-textsize.log 2>&1; then \
+		echo "check-verify: the textsize control PASSED verify, so"; \
+		echo "              nothing notices the branch check finding none"; \
+		exit 1; \
+	fi; \
+	grep -q "so the check inspected nothing" \
+		$(BUILD_DIR)/verify-bad-textsize.log || \
+		{ echo "check-verify: the textsize control failed, but not"; \
+		  echo "              through the direct-branch check"; exit 1; }
 # The backward-widening guard. A unit window may start on the instruction
 # BEFORE its site, which puts the site's first byte past the jump -- and if
 # anything branches to the site, arriving there runs the padding and falls
@@ -1492,7 +1508,7 @@ check-verify: $(PE_FIXED) $(PE_SOURCES) $(PE_LISTINGS)
 			{ echo "check-verify: the $$kind control failed, but not"; \
 			  echo "              through its own check"; exit 1; }; \
 	done
-	@echo "check-verify: all eighteen controls rejected, each by its own check"
+	@echo "check-verify: all nineteen controls rejected, each by its own check"
 
 # Build AVX PEs, rewrite them, and run both halves under wine. The originals
 # must fail -- this CPU has no AVX -- and each rewritten one must return its
