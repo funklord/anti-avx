@@ -5358,6 +5358,42 @@ source:	.long 1, 2, 3, 4
 """)
 
 
+# **The dispatch Starfield has 26 of that the matcher did not know**, at
+# 0x1434a5eb8 for one: the load writes over the register its base was in, so
+# the base is loaded again into another. The second case is reached through
+# the table alone, with the answer already in `xmm0`, and stands where the
+# window of the four-byte `vaddss` above it would reach. Finding 405.
+PROGRAMS["switchfar"] = (77, """
+	.text
+	.globl _start
+_start:
+here:					/* local, so `as` settles it */
+	subq	$40, %rsp
+	vzeroupper
+	movss	vals(%rip), %xmm1	/* 30.0 */
+	movss	vals+4(%rip), %xmm2	/* 40.0 */
+	movss	vals+8(%rip), %xmm0	/* 77.0 */
+	movl	$1, %eax
+	leaq	here - 0x1000(%rip), %rcx	/* __ImageBase */
+	movl	table - here + 0x1000(%rcx,%rax,4), %ecx
+	leaq	here - 0x1000(%rip), %rax
+	addq	%rax, %rcx
+	jmp	*%rcx
+case0:
+	vaddss	%xmm1, %xmm2, %xmm0
+case1:
+	cvttss2si %xmm0, %eax
+	addq	$40, %rsp
+	ret
+func_end:
+	.p2align 5
+table:	.long	case0 - here + 0x1000
+	.long	case1 - here + 0x1000
+	.long	0
+vals:	.float	30.0, 40.0, 77.0
+""")
+
+
 # Register-source 256-bit arithmetic, which is refused without permanent
 # slots and lowered with them. `vpaddd %ymm1,%ymm2,%ymm2` is the `lanereg`
 # shape: the second source is a REGISTER, so its upper half lives in a slot

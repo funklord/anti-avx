@@ -12745,6 +12745,18 @@ SWITCH_ADD = re.compile(r"^%(\w+),%(\w+)$")
 SWITCH_RELATIVE = re.compile(r"^\(%(\w+),%(\w+),4\),%(\w+)$")
 SWITCH_RIP = re.compile(r"^(-?0x[0-9a-f]+)\(%rip\),%(\w+)$")
 SWITCH_BACK = 16			# how far back a dispatch may be spread
+# What `offset_join` reads: an offset out of a table, 32 bits signed or not,
+# or 16; and a `lea` that joins it to its base with a displacement.
+OFFSET_LOAD = re.compile(r"^(-?0x[0-9a-f]+)?\(%(\w+),%(\w+),([24])\),%(\w+)$")
+OFFSET_LEA = re.compile(r"^(-?0x[0-9a-f]+)\(%(\w+),%(\w+),1\),%(\w+)$")
+OFFSET_LAYOUT = {("movslq", "4"): "<i", ("mov", "4"): "<I",
+                 ("movzwl", "2"): "<H", ("movzwq", "2"): "<H"}
+# How many `lea`s of one register are kept as what it may hold, how far
+# above its use one may stand, how many entries of a table with holes are
+# looked at, and what share of them must name an instruction: a quarter do
+# by chance.
+OFFSET_BASES, OFFSET_REACH, OFFSET_SPAN, OFFSET_SHARE = 6, 0x10000, 64, 0.6
+OFFSET_TABLES = True
 # The byte table a two-level dispatch reads its case number from first:
 # `movzbl 0xd35718(%rax,%r13,1),%eax`, the image base on either side.
 SWITCH_INDEX = re.compile(r"^(0x[0-9a-f]+)\(%(\w+),%(\w+),1\),%(\w+)$")
@@ -13032,6 +13044,88 @@ def switch_index(window):
 	return None
 
 
+def case_index(window):
+	"""(offset, length) of the byte table of case numbers read before a
+	dword table, or None, whichever register held the image base.
+
+	`switch_index` knows the holder from the `add`. Where that names another
+	register than the load, all there is to go by is that the byte read is
+	the dword's index. Finding 405.
+	"""
+	rows, slot = list(window), None
+	for k in range(len(rows) - 2, -1, -1):
+		mnemonic, operands = rows[k][2], rows[k][3] or ""
+		if slot is None:
+			match = OFFSET_LOAD.match(operands)
+			if mnemonic == "mov" and match and match.group(4) == "4":
+				slot = match.group(3)
+			continue
+		match = SWITCH_INDEX.match(operands)
+		if mnemonic != "movzbl" or not match \
+				or SWITCH_WIDE.get(match.group(4)) != slot:
+			continue
+		length = 256
+		for prior in rows[k - 1::-1] if k else ():
+			bound = SWITCH_BOUND.match(prior[3] or "")
+			if prior[2] == "cmp" and bound:
+				length = min(256, int(bound.group(1), 16) + 1)
+				break
+		return int(match.group(1), 16), length
+	return None
+
+
+def offset_join(window):
+	"""What joins a table's offset to its base at the window's last row.
+
+	`(base, register, displacement, layout, extra)`, or None: the offset was
+	read from `displacement(register, index, scale)` and is added to `base`,
+	`extra` with it. Pure, so it is tested.
+
+	**The offset's path to the jump is not always sixteen rows.** LLVM lifts
+	the table's `lea` out of the loop, and x86inc's assembly, which rav1e,
+	dav1d, x264 and ffmpeg share, loads the offset, adds the base and does
+	the block's first work before it jumps or calls:
+
+	    lea     0x20(%rip),%rdi            # any base, often code
+	    movzwl  0x13aebe(%rdi,%r10,2),%r10d
+	    add     %rdi,%r10
+	    ...
+	    jmp     *%r10
+
+	The join is the one step every form has, and an offset loaded with a
+	scale and added to a register is little else. Finding 405.
+	"""
+	rows = list(window)
+	if not rows:
+		return None
+	mnemonic, operands = rows[-1][2], rows[-1][3] or ""
+	extra = 0
+	if mnemonic == "add":
+		match = SWITCH_ADD.match(operands)
+		if not match:
+			return None
+		pair = match.groups()
+	elif mnemonic == "lea":
+		match = OFFSET_LEA.match(operands)
+		if not match:
+			return None
+		extra, pair = int(match.group(1), 16), match.group(2, 3)
+	else:
+		return None
+	for row in rows[-2::-1]:
+		match = OFFSET_LOAD.match(row[3] or "")
+		if not match:
+			continue
+		displacement, register, _index, scale, into = match.groups()
+		layout = OFFSET_LAYOUT.get((row[2], scale))
+		into = SWITCH_WIDE.get(into, into if row[2] == "movslq" else None)
+		if layout is None or into not in pair or pair[0] == pair[1]:
+			continue
+		base = pair[0] if into == pair[1] else pair[1]
+		return base, register, int(displacement or "0", 16), layout, extra
+	return None
+
+
 SWITCH_MERGED = ([], [], 0)
 
 
@@ -13136,7 +13230,8 @@ def switch_targets(instructions, binary, starts):
 		return None
 
 	found = set()
-	tables = 0
+	# By address, since one dispatch can be read both ways below.
+	tables = set()
 	# **Dispatches recognised, which is a different question from tables
 	# read.** A resolver that has broken still recognises the dispatch --
 	# Finding 174's doubled base found every one of them and then read
@@ -13153,12 +13248,95 @@ def switch_targets(instructions, binary, starts):
 	# Rows are indexed rather than unpacked so four-field `parse_listing`
 	# output works as well as five-field `parse_with_comments`.
 	window = deque(maxlen=SWITCH_BACK)
+	# {register: [(address, where)]}: what the latest `lea`s put in each.
+	bases, seen = {}, set()
+
+	def entries_of(table, origin, layout):
+		"""(targets, how many lead it without a hole) of an offset table.
+
+		A compiler's table has no hole. An assembler's is indexed by the
+		logarithm of a width, say, and starts before its first entry, so
+		what it reads up to there is the table in front of it; and where
+		a width is not served the entry is nought. It ends where the
+		share of entries naming an instruction falls for good.
+		"""
+		where, width = at(table), struct.calcsize(layout)
+		named, lead, kept, k = [], 0, 0, 0
+		while where is not None and where + (k + 1) * width <= len(data) \
+				and (lead == k or k < OFFSET_SPAN and layout != "<I"):
+			target = origin + struct.unpack_from(
+				layout, data, where + k * width)[0]
+			k += 1
+			if target in starts:
+				named.append(target)
+				lead += len(named) == k
+				if len(named) >= OFFSET_SHARE * k:
+					kept = len(named)
+		return named[:kept], lead
+
+	def index_table(index, slots):
+		"""Name the bytes of a table of case numbers as data."""
+		start = None if index is None or not slots else at(base + index[0])
+		if start is None:
+			return
+		length = 0
+		while (length < index[1] and start + length < len(data)
+		       and data[start + length] < slots):
+			length += 1
+		if length:
+			SWITCH_DATA.append((base + index[0], base + index[0] + length))
+
+	def joined(row):
+		"""Read the table whose offset `row` adds to its base, if it does."""
+		nonlocal dispatches
+		join = offset_join(window)
+		if join is None:
+			return
+		base_register, register, displacement, layout, extra = join
+
+		def held(name):
+			return [value for value, where in bases.get(name, ())
+			        if row[0] - where <= OFFSET_REACH]
+		for origin in held(base_register):
+			# Where the table's own register was worked out from the base
+			# rather than loaded, it lies somewhere after the base.
+			for table in {origin} if register == base_register else \
+					held(register) or {origin - displacement}:
+				key = (table + displacement, origin + extra, layout)
+				if key in seen:
+					continue
+				seen.add(key)
+				named, lead = entries_of(*key)
+				if len(named) < 2:
+					continue
+				found.update(named)
+				tables.add(key[0])
+				dispatches += 1
+				# Sixteen bits hit a code address by chance too often to
+				# call the bytes data, and an assembler keeps those
+				# tables out of `.text`.
+				if lead >= 2 and layout != "<H":
+					SWITCH_DATA.append((
+						key[0], key[0] + lead * struct.calcsize(layout)))
+				if layout == "<I" and origin == base:
+					index_table(case_index(window), len(named))
+
 	global SWITCH_MERGED
 	SWITCH_DATA.clear()
 	SWITCH_MERGED = ([], [], 0)
 	for row in instructions:
 		window.append(row)
 		mnemonic, operands = row[2], row[3] or ""
+		if OFFSET_TABLES and mnemonic in ("lea", "add"):
+			match = SWITCH_RIP.match(operands) if mnemonic == "lea" else None
+			if match is None:
+				joined(row)
+			else:
+				value = row[0] + len(row[1]) + int(match.group(1), 16)
+				known = [one for one in bases.get(match.group(2), ())
+				         if one[0] != value]
+				bases[match.group(2)] = known[1 - OFFSET_BASES:] \
+					+ [(value, row[0])]
 		if mnemonic != "jmp" or not operands.startswith("*%"):
 			continue
 		offset = switch_dispatch(window)
@@ -13197,20 +13375,11 @@ def switch_targets(instructions, binary, starts):
 		# the next function's prologue and kept three of its VEX
 		# instructions as data. A bound the dispatch checks still wins
 		# where it is shorter.
-		index = switch_index(window)
-		start = None if index is None else at(base + index[0])
-		if start is not None and entries:
-			length = 0
-			while (length < index[1] and start + length < len(data)
-			       and data[start + length] < len(entries)):
-				length += 1
-			if length:
-				SWITCH_DATA.append((base + index[0],
-				                    base + index[0] + length))
+		index_table(switch_index(window), len(entries))
 		if len(entries) >= 2:
 			found.update(entries)
-			tables += 1
-	return found, tables, dispatches
+			tables.add(base + offset)
+	return found, len(tables), dispatches
 
 
 # How far back a conservative scan looks for a producer when the walk could
@@ -18010,12 +18179,53 @@ def switch_selftest():
 			print(f"selftest: {what}: switch_index gave {got}, want "
 			      f"{expected}", file=sys.stderr)
 			failures += 1
+	for what, rows, join, index in OFFSET_CASES:
+		window = [(0, b"", mnemonic, operands) for mnemonic, operands in rows]
+		for name, got, want in (("offset_join", offset_join(window), join),
+		                        ("case_index", case_index(window), index)):
+			if got != want:
+				print(f"selftest: {what}: {name} gave {got}, want {want}",
+				      file=sys.stderr)
+				failures += 1
 	failures += switch_island_selftest()
 	if not failures:
 		print(f"selftest: {len(SWITCH_CASES)} switch dispatches, "
 		      f"{len(SWITCH_RELATIVE_CASES)} table-relative ones and "
-		      f"{len(SWITCH_INDEX_CASES)} index tables, read and refused")
+		      f"{len(SWITCH_INDEX_CASES)} index tables, read and refused; "
+		      f"{len(OFFSET_CASES)} offsets joined to their base")
 	return failures
+
+
+# What joins an offset to its base, and the byte table before it. The first
+# is Starfield's 0x1434a5eb8, whose load writes over its own base; the third
+# rav1e's 0x1801a7485; the fourth its 0x1801ea4ed. Finding 405.
+OFFSET_CASES = [
+	("the base loaded again into another register",
+	 [("cmp", "$0xa1,%r10d"), ("ja", "0x1434a6197"),
+	  ("lea", "-0x34a5e9a(%rip),%rcx"), ("cltq", ""),
+	  ("movzbl", "0x34a6228(%rcx,%rax,1),%eax"),
+	  ("mov", "0x34a61ec(%rcx,%rax,4),%ecx"),
+	  ("lea", "-0x34a5eb8(%rip),%rax"), ("add", "%rax,%rcx")],
+	 ("rax", "rcx", 0x34a61ec, "<I", 0), (0x34a6228, 0xa2)),
+	("LLVM's, with the table in %r13",
+	 [("movslq", "0x0(%r13,%r8,4),%r8"), ("add", "%r13,%r8")],
+	 ("r13", "r13", 0, "<i", 0), None),
+	("sixteen-bit offsets from a place in the code",
+	 [("movzwl", "0x13aebe(%rdi,%r10,2),%r10d"), ("add", "%rdi,%r10")],
+	 ("rdi", "rdi", 0x13aebe, "<H", 0), None),
+	("joined by a lea",
+	 [("movslq", "0xfd9cc(%rdi,%r10,4),%r10"), ("sub", "$0xb4,%r11d"),
+	  ("lea", "0xfd9cc(%r10,%rdi,1),%r10")],
+	 ("rdi", "rdi", 0xfd9cc, "<i", 0xfd9cc), None),
+	("a table found through a second one",
+	 [("movslq", "0x10(%rsi,%r15,4),%rbx"), ("add", "%rdi,%rbx")],
+	 ("rdi", "rsi", 0x10, "<i", 0), None),
+	("an element's value, joined to nothing it was read by",
+	 [("mov", "0x10(%rsi,%r15,4),%ebx"), ("add", "%rdi,%rcx")], None, None),
+	("a sixteen-bit load with a scale of four",
+	 [("movzwl", "0x10(%rdi,%r10,4),%r10d"), ("add", "%rdi,%r10")],
+	 None, None),
+]
 
 
 # gcc's dispatch, from a mingw -O3 -mavx2 build at 0x140001530: the table

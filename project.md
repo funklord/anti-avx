@@ -14190,6 +14190,39 @@ number that is easy to compute is not thereby the number the claim needs.
 **`make check` was green throughout.** Nothing in the suite exercises a borrowing run with a
 clashing passenger, which is why the fixture had to come from outside it.
 
+### Finding 405 -- dispatches nobody read, 26 of them Starfield's
+
+**A switch table that is not read is a set of places control arrives at and nothing keeps a
+window off**, and nothing said one had been passed over. `rav1e.dll` showed it: assembly that
+dispatches through tables of 16-bit offsets, 84 times, and LLVM's own form with the table in
+`%r13`, whose encoding needs a displacement of nought. Looked for with the same eye,
+**Starfield has 26**, `0x1434a5eb8` one of them:
+
+    lea     -0x34a5e9a(%rip),%rcx          # the image base
+    movzbl  0x34a6228(%rcx,%rax,1),%eax
+    mov     0x34a61ec(%rcx,%rax,4),%ecx    # written over its own base
+    lea     -0x34a5eb8(%rip),%rax          # so the base again, in another
+    add     %rax,%rcx
+    jmp     *%rcx
+
+`switch_dispatch` wanted one register for both. The tables hold up to 82 entries, every one
+an instruction. **The build of 2026-12-17 covers none of the targets**, 409 counting the
+doubtful, which was luck: `switchfar` is that dispatch with a window over its second case, and
+the old tool writes an image that dies there and passes `verify`.
+
+`offset_join` starts from the step every form has, an offset loaded with a scale and added to
+a register, instead of from the jump. The base is any of the last six `lea`s of that register
+within 64 KB, because LLVM lifts it out of loops; a table found through a second one, as the
+assembly's are, is looked for at the base. A table may have holes, indexed as it is by the
+logarithm of a block's width, so it is taken as far as three entries in five name an
+instruction. **Too many targets is the safe side**: a wrong one costs a window a neighbour.
+Starfield gains 574 and `rav1e.dll` 3,261, whose VEX goes from 2,639 left to 547, since code
+reached through the tables is now known to be code.
+
+Five live sites stay in `rav1e.dll`: four bytes long, targets themselves, with a target or an
+unmovable instruction next and no padding in reach. A window long enough to have five bytes
+to spare could lend them a slot; nothing compiled has wanted it.
+
 ### Finding 404 -- `--check` counted a function once for every jump in it
 
 `--check` called llama.cpp's `llama.dll` an AVX baseline build: 128 of 3,895 functions, 3.3%.
