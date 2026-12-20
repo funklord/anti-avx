@@ -1940,6 +1940,10 @@ CLOSE_SPLIT_RULE = True
 # {stub address: offset just past its `STACK_CLOSE`} for every stub
 # `build_stub` last built there that opened the stack. Finding 381.
 STUB_CLOSES = {}
+# {stub address: [(opens, closes)]} for a 256-bit passenger that borrows
+# sixteen bytes of stack for itself, as offsets of its first `lea` and past
+# its last. `STUB_CLOSES` speaks for the site's own borrow alone. Finding 403.
+STUB_BRACKETS = {}
 # {target: address} a branch re-emitted by `moved_branch` is aimed at
 # instead, set only while an earlier stub is rebuilt. Finding 374.
 STUB_REAIM = {}
@@ -11939,6 +11943,7 @@ def build_stub(start, encoding, operands, mnemonic, window, displaced,
 	"""
 	global BUILDING_CALLS
 	STUB_CLOSES.pop(stub_address, None)
+	STUB_BRACKETS.pop(stub_address, None)
 	STUB_FRAMES.pop(stub_address, None)
 	outer, BUILDING_CALLS = BUILDING_CALLS, []
 	try:
@@ -11950,6 +11955,7 @@ def build_stub(start, encoding, operands, mnemonic, window, displaced,
 		STUB_CALLS[stub_address] = (start, calls)
 	else:
 		STUB_CLOSES.pop(stub_address, None)
+		STUB_BRACKETS.pop(stub_address, None)
 	return out
 
 
@@ -12506,6 +12512,16 @@ def build_one(start, encoding, operands, mnemonic, window, displaced,
 				if reasons is not None:
 					reasons["a 256-bit passenger will not lower"] += 1
 				return None, 0
+			if len(wide_block or ()) > 3 and wide_block[3] == "stack":
+				# One borrow at a time: two would be thirty-two bytes, and
+				# no record says so.
+				if deferred or passenger_stack:
+					if reasons is not None:
+						reasons["a 256-bit passenger borrows stack inside "
+						        "another borrow"] += 1
+					return None, 0
+				STUB_BRACKETS.setdefault(stub_address, []).append(
+					(len(body), len(body) + len(fixed)))
 		else:
 			fixed = emit_swallowed(entry, body, stub_address, pool,
 			                       spill_base, reasons, base,
@@ -21579,6 +21595,21 @@ def apply_all(binary, listing, output):
 		if CLOSE_SPLIT_RULE and closed is not None and closed < length:
 			pieces = [(begin, begin + closed, prologue),
 			          (begin + closed, end, 0)]
+		# **And each borrow of a passenger's own**, opened after the site's
+		# is given back: a record for it, with the allocation five bytes
+		# in. Finding 403.
+		for opens, closes in STUB_BRACKETS.get(stub_address, ()):
+			for at in (opens, closes - len(STACK_CLOSE)):
+				at += stub_address - stub_base
+				if bytes(blob[at:at + 4]) != STACK_OPEN[:4]:
+					raise SystemExit(f"apply: the stub at 0x{stub_address:x} "
+					                 f"moves the stack somewhere else than it "
+					                 f"says")
+			last_begin, last_end, last_prologue = pieces.pop()
+			if last_begin < begin + opens:
+				pieces.append((last_begin, begin + opens, last_prologue))
+			pieces.append((begin + opens, begin + closes, len(STACK_OPEN)))
+			pieces.append((begin + closes, last_end, 0))
 		# **And what precedes the borrow, where it is past byte 255.** The
 		# offset its allocation completes at is one byte of `UNWIND_INFO`,
 		# and EVERSPACE 2 has a stub that runs more than 255 bytes of

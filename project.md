@@ -14190,6 +14190,18 @@ number that is easy to compute is not thereby the number the claim needs.
 **`make check` was green throughout.** Nothing in the suite exercises a borrowing run with a
 clashing passenger, which is why the fixture had to come from outside it.
 
+### Finding 403 -- a second borrow of the stack in one stub, and a record for the first
+
+`ggml-cpu-haswell.dll`, clang's again, was refused: *17 stub instruction(s) run with a
+stack their unwind record does not describe*. At `0x1802bdc7e` a window's own lowering had
+borrowed sixteen bytes of stack for its block pointer and given them back, and then its
+256-bit passenger (Finding 379) did the same for its own. The code is right. The record
+splits at the release (Finding 381) and spoke for one borrow a stub, so an exception taken
+in the second would have been unwound sixteen bytes out. `STUB_BRACKETS` keeps each
+passenger's borrow, and each gets a record; a passenger that would borrow inside another
+borrow is refused, two being thirty-two bytes and nothing saying so. Fixture
+`unitpassstack`: 77 either way, and `verify` refuses the one built without it.
+
 ### Finding 402 -- clang's padding is `nop`, and what is left is said
 
 **llama.cpp's clang-built DLLs of release b13548** (`ggml-cpu-*.dll`, one for each

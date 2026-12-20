@@ -2229,6 +2229,66 @@ tls_directory:
 """)
 
 
+# **The same with no register to spare**, ggml-cpu's 0x1802bdc7e: the load
+# and the passenger store each borrow sixteen bytes of stack for their
+# block pointer, one after the other in the one stub, and the record spoke
+# for the first alone. An exception in the second borrow would have been
+# unwound sixteen bytes out; `verify` refused the image for it. Finding 403.
+PROGRAMS["unitpassstack"] = (77, """
+	.text
+	.globl _start
+_start:
+	subq	$136, %rsp
+	vzeroupper
+	leaq	source(%rip), %rsi
+	movq	%rsp, %rcx
+	movl	$1, %eax		/* every volatile is read after the join */
+	movl	$2, %r8d
+	movl	$3, %r9d
+	movl	$4, %r10d
+	movl	$5, %r11d
+	xorl	%edx, %edx
+	testl	%edx, %edx
+	je	site			/* taken */
+	vmovups	32(%rsi), %ymm0		/* the other arm, never run */
+	jmp	next			/* rel8: the join is a target */
+site:
+	vmovups	(%rsi), %ymm0		/* four bytes, a target */
+next:
+	vmovups	%ymm0, (%rcx)		/* four bytes, the join */
+	addl	16(%rcx), %eax		/* 1 + 53 */
+	addl	28(%rcx), %eax		/* 8 */
+	addl	(%rcx), %eax		/* 1 */
+	addl	%edx, %eax		/* 0 */
+	addl	%r8d, %eax
+	addl	%r9d, %eax
+	addl	%r10d, %eax
+	addl	%r11d, %eax		/* 14 more: 77 */
+	addq	$136, %rsp
+	ret
+func_end:
+	.p2align 5
+source:	.long 1, 2, 3, 4
+	.long 53, 6, 7, 8
+	.long 9, 9, 9, 9
+	.long 9, 9, 9, 9
+	.p2align 4
+tls_raw:
+	.long	0x55667788, 0x11223344
+	.long	0, 0
+tls_raw_end:
+tls_index:
+	.long	0
+	.long	0
+tls_callbacks:
+	.quad	0
+	.p2align 3
+tls_directory:
+	.quad	0, 0, 0, 0
+	.long	0, 0
+""")
+
+
 # **A forward hammock offered beside a backward one.** The second arm of an
 # if/else whose site is a branch target, so its own window is a backward
 # hammock starting on the `jne` -- and the `vmaxss` above takes that `jne`
