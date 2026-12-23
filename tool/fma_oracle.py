@@ -13,7 +13,9 @@ destination's upper lanes, shows as well as a wrong low float.
 Each side also checks itself against glibc's `fmaf`, which is correctly
 rounded in software, with the operands and signs this file names from the
 SDM rather than from `detour`'s own reading of the suffix. So qemu and the
-lowering agreeing is not the only witness: each agrees with a third.
+lowering agreeing is not the only witness: each agrees with a third. Which
+NaN comes out is the SDM's rule and not `fmaf`'s, so the harness has that
+rule: the first operand that is one, sign and all, or the default NaN.
 
 The control is the default lowering, `mulss` and `addss`, which must be
 seen to disagree -- otherwise the inputs cannot tell one rounding from two
@@ -155,10 +157,27 @@ static float pick(void)
 		return special[next() % (sizeof special / sizeof *special)];
 	float f;
 	r = next();
+	if ((r & 63) == 1)	/* a NaN of either sign, some of them signalling */
+		r = (next() | 0x7f800001);
+	else
+		r = next();
 	if ((r & 3) == 0)	/* narrow exponents make cancellation likely */
 		r = (r & 0x807fffff) | ((uint32_t)(120 + next() % 16) << 23);
 	memcpy(&f, &r, 4);
 	return f;
+}
+
+/* The SDM's rule for a fused multiply-add's NaN: a, b, c in that order. */
+static uint32_t first_nan(float a, float b, float c)
+{
+	float of[3] = {a, b, c};
+	for (int i = 0; i < 3; i++) {
+		uint32_t bits;
+		memcpy(&bits, &of[i], 4);
+		if ((bits & 0x7fffffff) > 0x7f800000)
+			return bits | 0x400000;
+	}
+	return 0xffc00000;
 }
 
 int main(void)
@@ -176,6 +195,10 @@ int main(void)
 		float a[4], b[4], c[4];
 		for (int k = 0; k < LANES; k++) {
 			a[k] = pick(), b[k] = pick(), c[k] = pick();
+			if ((next() & 1023) == 0) {	/* infinity times zero */
+				a[k] = next() & 1 ? INFINITY : -0.0f;
+				b[k] = 1 / a[k];
+			}
 			/* The product nearly cancels the addend: where one rounding
 			 * and two disagree. Only from a finite product, because this
 			 * is the harness's own arithmetic and qemu propagates a NaN
@@ -203,15 +226,8 @@ int main(void)
 		float upper[3];
 		memcpy(upper, &in[D][1], 12);
 		run(out, in);
-		/* Which NaN comes out of several is the SSE instructions' choice,
-		 * not the FMA's (see FMA_EXACT), so a NaN result is hashed as
-		 * one NaN and counted. */
 		for (int k = 0; k < LANES; k++)
-			if (isnan(out[D][k])) {
-				uint32_t quiet = 0x7fc00000;
-				memcpy(&out[D][k], &quiet, 4);
-				nans++;
-			}
+			nans += isnan(out[D][k]) != 0;
 		for (int r = 0; r < 16; r++) {
 			if (r == SCRATCH)
 				continue;
@@ -230,7 +246,9 @@ int main(void)
 			uint32_t w, g;
 			memcpy(&w, &want, 4);
 			memcpy(&g, &got, 4);
-			if (w != g && !(isnan(want) && isnan(got)))
+			if (isnan(want))
+				w = first_nan(in[A][k], in[B][k], in[C][k]);
+			if (w != g)
 				wrong++;
 		}
 	}

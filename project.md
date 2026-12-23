@@ -14190,6 +14190,22 @@ number that is easy to compute is not thereby the number the claim needs.
 **`make check` was green throughout.** Nothing in the suite exercises a borrowing run with a
 clashing passenger, which is why the fixture had to come from outside it.
 
+### Finding 411 -- the exact FMA negated a NaN, and its oracle had been told not to look
+
+**`--fma=exact` gave a NaN the wrong sign in every negating form.** The helper flips the
+sign of the product or the addend with an `xorpd`, and the hardware does not negate a NaN:
+`vfnmadd132ss` of `ffc05d4b` came out with its sign clear. ggml's block runs showed it. The oracle
+could not, because it folded every NaN into one before comparing, on the ground that which
+NaN comes out was the SSE instructions' choice.
+
+It is not: the SDM gives a fused multiply-add the first of a, b and c that is a NaN, sign and
+all. The helper now does that: it negates only what is a number; takes c's NaN where a*b is
+infinity times zero, which makes a NaN of its own; and a scalar memory multiplier goes in as
+the second factor, where it went in as the first. The oracle compares the NaN's bits, against
+qemu and against that rule, with NaNs of both signs, signalling ones and infinity times zero
+among the inputs: the old helper fails 18 of the 20 forms, the other two having one register
+for all three operands, and the new one none at 2,000,000 inputs each.
+
 ### Finding 410 -- an add need not park its operand, and two parks pay for a register
 
 **A Stockfish spends 39% of its time adding and subtracting rows of words**, and `parked_high`

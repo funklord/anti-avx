@@ -745,10 +745,9 @@ def lower_fma(vex, tail, mnemonic, scratch, address=0, encoding=b"", at=0,
 # every stub has had a record since Finding 46, and the helper has its own,
 # so an unwinder can walk out of either.
 #
-# What "exact" covers: every result that is not a NaN, under the default
-# MXCSR (round to nearest). Which NaN comes out when several go in, and its
-# sign through a negated form, follow the SSE instructions rather than the
-# FMA, as the default lowering already does. A packed single is the scalar
+# What "exact" covers: every result under the default MXCSR (round to
+# nearest), a NaN's bits too (Finding 411), which the default lowering takes
+# from the SSE instructions instead. A packed single is the scalar
 # helper once per lane, the lane's result inserted into the destination
 # where no later lane reads it; a 256-bit one in a span does the same for
 # its upper half between slots (`fma_span_exact`). Double precision keeps
@@ -786,6 +785,10 @@ def fma_helper(register, operation):
 	Saves and restores every other register it touches, and writes no flag:
 	it can be called between a compare and the branch that reads it, which
 	is why the frame is moved with `lea` (Finding 363).
+
+	**A NaN comes out as the hardware gives it**: the first of a, b and c
+	that is one, with its own sign whatever the operation negates, and c's
+	also where a*b is infinity times zero. Finding 411.
 	"""
 	work = [n for n in range(8) if n != register][:5]
 	x, y, s, t, u = work
@@ -797,18 +800,34 @@ def fma_helper(register, operation):
 	out += encode_rr(0xF3, b"\x0f\x5a", x, register)	# cvtss2sd a
 	out += encode_rr(0x66, b"\x0f\x70", y, register, 0x55)	# pshufd b
 	out += encode_rr(0xF3, b"\x0f\x5a", y, y)
+	out += encode_rr(0x66, MOVAPS, t, y)
+	out += encode_rr(sd, b"\x0f\xc2", t, x, 7)		# cmpordsd: a, b
 	out += encode_rr(sd, b"\x0f\x59", x, y)			# p = a*b, exact
 	out += encode_rr(0x66, b"\x0f\x70", y, register, 0xAA)	# pshufd c
 	out += encode_rr(0xF3, b"\x0f\x5a", y, y)
+	# Where only c is a NaN, p is 0: infinity times zero would make a NaN
+	# of its own and the sum would take that one.
+	out += encode_rr(0x66, MOVAPS, u, y)
+	out += encode_rr(sd, b"\x0f\xc2", u, u, 3)		# cmpunordsd: c
+	out += encode_rr(0x66, b"\x0f\x54", t, u)		# andpd
+	out += encode_rr(0x66, b"\x0f\x55", t, x)		# andnpd
+	out += encode_rr(0x66, MOVAPS, x, t)
 	# A sign flip is exact and keeps a zero's sign, which `0 - p` would not:
-	# -(+0) - (+0) is -0.
+	# -(+0) - (+0) is -0. Not of a NaN, which the hardware does not negate.
+	def negate(value):
+		"""xorpd the sign in `s` into `value`, unless it is a NaN."""
+		return encode_rr(0x66, MOVAPS, t, value) \
+			+ encode_rr(sd, b"\x0f\xc2", t, t, 7) \
+			+ encode_rr(0x66, b"\x0f\x54", t, s) \
+			+ encode_rr(0x66, b"\x0f\x57", value, t)
+
 	if operation in ("nmadd", "nmsub", "msub"):
 		out += encode_rr(0x66, b"\x0f\x76", s, s)		# pcmpeqd
 		out += encode_rr(0x66, b"\x0f\x73", 6, s, 63)	# psllq $63
 		if operation.startswith("n"):
-			out += encode_rr(0x66, b"\x0f\x57", x, s)	# xorpd: -p
+			out += negate(x)				# -p
 		if operation.endswith("msub"):
-			out += encode_rr(0x66, b"\x0f\x57", y, s)	# xorpd: -c
+			out += negate(y)				# -c
 	# TwoSum (Knuth): s + e == x + y exactly.
 	out += encode_rr(0x66, MOVAPS, s, x)
 	out += encode_rr(sd, b"\x0f\x58", s, y)			# s = x + y
@@ -900,8 +919,8 @@ def lower_fma_exact(vex, tail, negated, operation, order, scratch, address,
 	"""A single-precision FMA as calls to its helper. See `FMA_EXACT`.
 
 	`scratch` carries the operands in and the result out: a, b and c go to
-	its lanes 0, 1 and 2 -- the product's order does not matter, since it
-	is exact -- and `movss` writes the low float of the destination and
+	its lanes 0, 1 and 2 -- in that order, which decides nothing but which
+	of two NaNs comes out (Finding 411) -- and `movss` writes the low float of the destination and
 	leaves DEST[127:32] as the FMA does. A memory operand is read before
 	the call, where any `rsp` it is based on is still the original's.
 
@@ -947,7 +966,8 @@ def lower_fma_exact(vex, tail, negated, operation, order, scratch, address,
 	elif factors[1] is MEMORY:
 		body += encode_mem(0xF3, b"\x0f\x10", scratch, vex, tail, address,
 		                   encoding, at)
-		body += insert(0, 1, factors[0])
+		body += insert(0, 1, scratch)
+		body += insert(0, 0, factors[0])
 		body += insert(0, 2, addend)
 	else:
 		body += encode_movaps(scratch, factors[0])
