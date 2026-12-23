@@ -14190,6 +14190,31 @@ number that is easy to compute is not thereby the number the claim needs.
 **`make check` was green throughout.** Nothing in the suite exercises a borrowing run with a
 clashing passenger, which is why the fixture had to come from outside it.
 
+### Finding 410 -- an add need not park its operand, and two parks pay for a register
+
+**A Stockfish spends 39% of its time adding and subtracting rows of words**, and `parked_high`
+gave each of them four loads and two stores: legacy SSE wants the memory operand aligned, so
+with one helper it was loaded, stored in a slot, and read back from there. Two ways out:
+
+- **Where the sources may be exchanged** (`COMMUTATIVE_YMM`) the slot is itself the aligned
+  operand: `movups mem+16,H; paddw slot,H; movups H,slot`. The low half of `D = S op mem`
+  loads into D and needs no copy of S.
+- **`psubw` may not be exchanged, and two parks in a window cost what stashing a register
+  does.** `unit_candidate` then takes a volatile xmm the window does not name, stashed in the
+  slot the parks would have used.
+
+Measured on this Westmere, the least of 200,000 trials, for the stub at `0x14001faa8` cut to
+eight adds and eight subtracts: **68 cycles before, 56 with the first, 47.5 with both**. The
+whole program does not settle it at load 230: 4.60 s before and 4.44 with both, means of six
+runs each in turn, with runs of one image up to 0.7 apart. A chain on one register (`D = D op
+mem` many times over) is bound by the slot's store-to-load round trip, 6.5 cycles a link, and
+gains nothing. Dropping loads of what the helper already holds is worth nothing either: 58 in
+that image, 203 in the game's million stub instructions, the low half having used the helper in
+between.
+
+`make check-upper` has the shape, and `block_oracle` agrees on all 2,375 of that Stockfish's
+runs that come to their end.
+
 ### Finding 409 -- a reader the walk gave up on was left reading its slot, and a new oracle
 
 **A Stockfish 17 built by gcc for a Haswell computed something else after the rewrite, and

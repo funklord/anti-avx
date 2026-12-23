@@ -3,6 +3,11 @@
  * keeps upper halves in slots has to know it, however the loop is shaped:
  * this one has a cold path that jumps back in from below, which is what
  * gcc made of Stockfish's accumulator. Exits 77 where the clamp is right.
+ *
+ * And that accumulator itself: words added from memory and words subtracted,
+ * at addresses that are not aligned. The sources of an add may be exchanged
+ * and those of a subtract may not, so each has its own way of doing the
+ * upper half.
  */
 #include <stdio.h>
 
@@ -41,9 +46,31 @@ static void clamp(short *out, const short *in, long long blocks, long long passe
 	: "rax", "xmm1", "xmm2", "xmm3", "memory", "cc");
 }
 
+__attribute__((noinline))
+static void accumulate(short *sum, const short *more, const short *less)
+{
+	__asm__ volatile(
+	"vmovdqu (%[sum]), %%ymm5\n\t"
+	"vmovdqu 32(%[sum]), %%ymm6\n\t"
+	"vmovdqu 64(%[sum]), %%ymm7\n\t"
+	"vpaddw (%[more]), %%ymm5, %%ymm5\n\t"
+	"vpaddw 32(%[more]), %%ymm6, %%ymm1\n\t"
+	"vpaddw 64(%[more]), %%ymm7, %%ymm7\n\t"
+	"vpsubw (%[less]), %%ymm5, %%ymm5\n\t"
+	"vpsubw 32(%[less]), %%ymm1, %%ymm2\n\t"
+	"vpsubw 64(%[less]), %%ymm7, %%ymm7\n\t"
+	"vmovdqu %%ymm5, (%[sum])\n\t"
+	"vmovdqu %%ymm2, 32(%[sum])\n\t"
+	"vmovdqu %%ymm7, 64(%[sum])\n\t"
+	"vzeroupper\n\t"
+	: : [sum] "r"(sum), [more] "r"(more), [less] "r"(less)
+	: "xmm1", "xmm2", "xmm5", "xmm6", "xmm7", "memory");
+}
+
 int main(void)
 {
 	short in[64], out[64];
+	short sum[49], more[49], less[49];
 	int wrong = 0;
 
 	for (int i = 0; i < 64; i++)
@@ -52,5 +79,14 @@ int main(void)
 	for (int i = 0; i < 64; i++)
 		wrong += out[i] != (in[i] > 0 ? in[i] : 0);
 	printf("%d of 64 wrong\n", wrong);
+	for (int i = 0; i < 49; i++) {
+		sum[i] = 1000 * i;
+		more[i] = 7 * i * i;
+		less[i] = 300 - 11 * i;
+	}
+	accumulate(sum + 1, more + 1, less + 1);
+	for (int i = 1; i < 49; i++)
+		wrong += sum[i] != (short)(1000 * i + 7 * i * i - 300 + 11 * i);
+	printf("%d wrong with the sums\n", wrong);
 	return wrong ? 1 : 77;
 }

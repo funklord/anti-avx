@@ -7052,6 +7052,44 @@ def spare_slot(block):
 	return block[10] if block is not None and len(block) > 10 else None
 
 
+def commuted_high(vex, tail, mnemonic, helper, base, source, block):
+	"""A lane upper half whose two sources may be exchanged, or None.
+
+	    movups mem+16,H;  op source,H
+
+	`parked_high` keeps the original's order and pays for it with a store
+	and a load of what was just loaded. An integer add or a compare for
+	equality is the same either way round, and the slot is as good a
+	memory operand as the parked one. Half of what a Stockfish spends in
+	its accumulator is this. Finding 410.
+	"""
+	if mnemonic not in COMMUTATIVE_YMM or block is None \
+			or not slot_arithmetic_safe():
+		return None
+	load = load_operand(vex, tail, helper, SLOT)
+	if load is None:
+		return None
+	register = block[0]
+	operate = inplace.sse_encoding(
+		dict(vex, L=0, R=helper >> 3, X=0, B=register >> 3),
+		bytes([tail[0], 0x80 | ((helper & 7) << 3) | (register & 7)])
+		+ struct.pack("<i", base + source * SLOT))
+	return None if operate is None else load + operate
+
+
+def commuted_low(vex, tail, mnemonic, source):
+	"""`movups mem,%xmmD; op %xmmS,%xmmD` for D = S op mem, or None: the
+	copy of S into D is not needed where the sources may be exchanged."""
+	if mnemonic not in COMMUTATIVE_YMM:
+		return None
+	target = ((tail[1] >> 3) & 7) | (vex["R"] << 3)
+	load = load_operand(vex, tail, target, 0)
+	operate = inplace.sse_encoding(
+		dict(vex, L=0, X=0, B=source >> 3),
+		bytes([tail[0], 0xC0 | (tail[1] & 0x38) | (source & 7)]))
+	return None if load is None or operate is None else load + operate
+
+
 def parked_high(vex, tail, helper, base, park, source, block, at):
 	"""A lane upper half with no second helper, or None.
 
@@ -8819,12 +8857,15 @@ def lower_ymm_span(entries, base, helper, at, pool, block=None,
 				return refuse("lanemem source is in no slot")
 			low_dst = scratch_finder.xmm_numbers(shape[1])[0]
 			low_s1 = scratch_finder.xmm_numbers(shape[2])[0]
-			if low_dst != low_s1:
+			low = commuted_low(vex, tail, mnemonic, low_s1) \
+				if low_dst != low_s1 else None
+			if low_dst != low_s1 and low is None:
 				body += encode_movaps(low_dst, low_s1)
 			# The helper is free until the upper half, so the low half
 			# loads its operand through it. Finding 341.
-			low = narrow_piece(vex, tail, 0, address, len(encoding),
-			                   at + len(body), scratch=helper)
+			if low is None:
+				low = narrow_piece(vex, tail, 0, address, len(encoding),
+				                   at + len(body), scratch=helper)
 			if low is None:
 				return refuse("lanemem low half cannot be narrowed")
 			body += low
@@ -8832,8 +8873,9 @@ def lower_ymm_span(entries, base, helper, at, pool, block=None,
 			# DESTINATION's, which are different slots -- the one thing
 			# that separates this from `lane`.
 			high_vex, high_tail = retarget(vex, tail, helper)
-			parked = None
-			if second_helper is None:
+			parked = commuted_high(high_vex, high_tail, mnemonic, helper,
+			                       base, second, block)
+			if parked is None and second_helper is None:
 				park = slot if slot != second else spare_slot(block)
 				parked = parked_high(high_vex, high_tail, helper, base,
 				                     park, second, block, at + len(body))
@@ -8874,8 +8916,9 @@ def lower_ymm_span(entries, base, helper, at, pool, block=None,
 			return refuse("lane low half cannot be narrowed")
 		body += low
 		high_vex, high_tail = retarget(vex, tail, helper)
-		parked = None
-		if second_helper is None:
+		parked = commuted_high(high_vex, high_tail, mnemonic, helper, base,
+		                       slot, block)
+		if parked is None and second_helper is None:
 			parked = parked_high(high_vex, high_tail, helper, base,
 			                     spare_slot(block), slot, block,
 			                     at + len(body))
@@ -10543,6 +10586,28 @@ def unit_candidate(instructions, plain, index, blocked, home,
 		if free_slots:
 			product_slot = free_slots[0]
 			claimed.add(product_slot)
+	# **Two parked operands pay for a register.** A park is a store and a
+	# load, and so is stashing a volatile xmm the window does not name, once
+	# for all of them: `movups mem+16,H2; movups slot,H; op H2,H`. An
+	# operation whose sources may be exchanged parks nothing
+	# (`commuted_high`), so what is counted is the rest, `psubw` first of
+	# all. Not in mode True, whose first helper holds the index register
+	# until the pointer stands. Finding 410.
+	if product_slot is not None and block[3] is not True \
+			and not any(instructions[position][2] in FMA_SPAN_FORMS
+			            for _k, position, _r in members) \
+			and sum(1 for kind, position, _r in members
+			        if parks(kind, position) and instructions[position][2]
+			        not in COMMUTATIVE_YMM) >= 2:
+		named = set(helpers)
+		for _kind, position, _r in members:
+			named |= set(scratch_finder.xmm_numbers(
+				instructions[position][3] or ""))
+		loose = [n for n in VOLATILE_XMM if n not in named]
+		if loose:
+			stashed_xmm += ((loose[0], product_slot),)
+			helpers += (loose[0],)
+			product_slot = None
 	block = block[:5] + (mover, mover_save, borrowed_xmm, stashed_xmm,
 	                     mover_slot, product_slot)
 	first = helpers[0] if helpers else None
