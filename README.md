@@ -322,6 +322,8 @@ make check-mingw  gcc and clang -mavx2 builds, a DLL among them, rewritten,
                   rewritten both ways against fmaf and a multiply and add
 make check-claim  a program that refuses to start without AVX2
 make check-newer  VEX newer than AVX2, which is left where it is
+make check-upper  upper halves cleared before a loop or a call
+make check-blocks every straight run of the game against its rewrite
 make check-fma    --fma=exact against the original FMA, run under qemu
 make hooks        install the commit-msg hook into .git/hooks
 make help         every target

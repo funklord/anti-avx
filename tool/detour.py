@@ -9560,6 +9560,81 @@ NOT_A_WRITE = ("vcomiss", "vcomisd", "vucomiss", "vucomisd", "vptest",
                "vtestps", "vtestpd", "vpcmpistri", "vpcmpestri")
 
 
+def upper_writers(instructions, index, register, blocked, sources):
+	"""(narrow, others): the positions whose write can have cleared the
+	upper half of `register` as it is read at `index`, and whether anything
+	else can have decided it.
+
+	Every way in is followed and each instruction looked at once, so there
+	is no depth to run out of. This asked `reaching_definitions`, which
+	gives up on a long or nested loop, and a reader it gave up on was left
+	reading its slot: a Stockfish built by gcc zeroes ymm1 before its
+	accumulator loop, `vpmaxsw` clamped the upper lanes against whatever
+	the slot held, and the search went another way. Finding 409.
+
+	**A call is walked through.** The upper halves are volatile, so a value
+	read after a call is one the compiler knows the callee leaves alone,
+	which gcc does for a callee in the same unit: it cleared ymm4, called,
+	and read ymm4. Where the callee does not leave it, nothing reads it.
+	"""
+	short = "%xmm" + register[len("%ymm"):]
+	narrow, others = [], False
+	seen, work = set(), []
+
+	def before(position):
+		"""Queue what can have run just before `position`."""
+		nonlocal others
+		if instructions[position][0] in blocked:
+			ways = predecessors_of(instructions, position, sources)
+			if ways is None:
+				others = True
+				return
+			for way, inclusive in ways:
+				if way not in seen:
+					seen.add(way)
+					# A jump writes nothing, and what is before it in the
+					# listing does run before it.
+					work.append((way, inclusive))
+			return
+		if position == 0:
+			others = True
+			return
+		mnemonic = instructions[position - 1][2]
+		if mnemonic.startswith(CONTROL_PREFIXES) \
+				and not mnemonic.startswith("call") \
+				and not conditional_branch(mnemonic):
+			return			# nothing falls through it
+		if position - 1 not in seen:
+			seen.add(position - 1)
+			work.append((position - 1, True))
+
+	before(index)
+	while work:
+		position, inclusive = work.pop()
+		_address, encoding, mnemonic, operands, _c = instructions[position]
+		if inclusive:
+			if mnemonic in UPPER_HALF_KILLERS:
+				narrow.append(position)
+				continue
+			fields = inplace.split_operands(operands or "")
+			if fields and fields[-1] in (short, register) \
+					and mnemonic not in NOT_A_WRITE:
+				if inplace.decode_vex(encoding) is not None:
+					# `vextracti128` and the narrowing conversions are
+					# VEX.256 and write an xmm, which clears as well.
+					if fields[-1] == short:
+						narrow.append(position)
+					else:
+						others = True
+					continue
+				if encoding[:1] == b"\x62":
+					others = True
+					continue
+				# Legacy SSE leaves the upper half as it was.
+		before(position)
+	return narrow, others
+
+
 def zeroed_uppers(instructions, blocked, sources):
 	"""(zeroed, partly, writers) -- see `ZEROED_UPPER` and `CLEARING_WRITERS`.
 
@@ -9580,33 +9655,16 @@ def zeroed_uppers(instructions, blocked, sources):
 		if vex is None or not vex["L"]:
 			continue
 		for field in upper_half_sources(mnemonic, operands):
-			try:
-				where = reaching_definitions(instructions, position, field,
-				                             blocked, sources=sources,
-				                             depth=JOIN_DEPTH)
-			except JoinCycle:
-				where = None
-			if not where:
+			narrow, others = upper_writers(instructions, position, field,
+			                               blocked, sources)
+			if not narrow:
 				continue
-			# **A compare names its last operand and writes only flags**,
-			# and `reaching_definitions` stops at it as though it wrote.
-			# What stands behind it is unknown here, so the field is left
-			# exactly as it was before this pass: `regioncarry`'s
-			# `vcomiss %xmm0,%xmm0` sits between a 256-bit load and its
-			# reader, and refusing that reader killed the region.
-			if any(instructions[one][2] in NOT_A_WRITE for one in where):
-				continue
-			narrow = []
-			for one in where:
-				p_vex = inplace.decode_vex(instructions[one][1])
-				if p_vex is not None and not p_vex["L"]:
-					narrow.append(instructions[one][0])
-			if len(narrow) == len(where):
+			if not others:
 				zeroed.setdefault(address, set()).add(field)
-			elif narrow:
-				partly.setdefault(address, set()).add(field)
-				for one in narrow:
-					writers.setdefault(one, set()).add(field)
+				continue
+			partly.setdefault(address, set()).add(field)
+			for one in narrow:
+				writers.setdefault(instructions[one][0], set()).add(field)
 	return zeroed, partly, writers
 
 # **Why each dropped window was dropped**, keyed `(strategy, reason)`.

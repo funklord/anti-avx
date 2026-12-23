@@ -14190,6 +14190,39 @@ number that is easy to compute is not thereby the number the claim needs.
 **`make check` was green throughout.** Nothing in the suite exercises a borrowing run with a
 clashing passenger, which is why the fixture had to come from outside it.
 
+### Finding 409 -- a reader the walk gave up on was left reading its slot, and a new oracle
+
+**A Stockfish 17 built by gcc for a Haswell computed something else after the rewrite, and
+`verify` passed it.** 98,975 nodes on a fixed bench where the original and its own SSE build
+search 103,119; with this fixed it searches those too, and 359,960 at depth 10. Built from Debian's source with `-O3 -mavx2 -mbmi2` and run under wine; the
+build by clang was right. Two of 153 changed functions were wrong, found by putting functions
+back one by one.
+
+**The cause is Finding 333's pass.** `vpxor %xmm1,%xmm1,%xmm1` clears all of ymm1, the slot is
+not cleared with it, and `zeroed_uppers` is what tells the reader to use zeroes. It asked
+`reaching_definitions`, whose walk has a depth, and where that had no answer the code said
+`continue`: the reader read the slot. gcc jumps into its loops from cold code placed below
+them, which is where the walk gives up. In that image it gave up on 122 reads and **a clearing
+write did reach 42 of them**. `upper_writers` follows every way in and looks at each
+instruction once, so it always has an answer; where the walk had one too, the two agree on
+every read.
+
+**And it goes through calls.** gcc knows what a callee in the same unit leaves alone: the
+fixture's `main` clears ymm4, calls, and reads ymm4. A read after a call is one the compiler
+knows survived, so nothing is lost by following it.
+
+**`tool/block_oracle.py` runs every straight run of an image against its rewrite**, because
+nothing here could have found this. `function_oracle` calls whole functions and 18 of the 150
+came to their end, neither of the two among them. This enters at every branch target and after
+every transfer with the registers set, stops both images at the next transfer with an `int3`,
+and maps whatever page a run reaches for. **2,375 of Stockfish's 2,423 changed runs come to
+their end.** The upper halves are compared with the slots, and a register every way in has
+cleared goes in with garbage in its slot, which is what shows a reader that trusts it. On the
+repaired image nothing differs but registers and stack words the rewrite borrowed, and each of
+those is followed to show that nothing reads it.
+
+`make check-upper`: the old tool gets 32 of 64 lanes wrong and six runs differ; now none.
+
 ### Finding 408 -- one routine for a newer CPU, and the whole image was refused
 
 **An AVX2 baseline does not stop a program holding code for more than AVX2.** Crypto and

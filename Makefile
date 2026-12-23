@@ -81,7 +81,7 @@ DEPS       = $(OBJS:.o=.d) $(TEST_OBJS:.o=.d)
         check-f16c \
         check-f16c-exhaustive check-f16c-oracle check-fmaddsub check-permil \
         check-isa check-mingw windows-kit check-integers check-scalar \
-        check-forms check-reach check-claim check-newer \
+        check-forms check-reach check-claim check-newer check-upper \
         scan report \
         coverage disassemble patch patch-plan patch-verify detour bench outside \
         placement check-aliasing check-lowering scratch-check check-pe \
@@ -2134,6 +2134,38 @@ check-newer: fixture/mingw/newer.c | $(BUILD_DIR)
 		{ echo "check-newer: exited $$got, want 77"; exit 1; }
 	@echo "check-newer: VEX newer than AVX2 is left alone, and the rest runs"
 
+# **An upper half cleared by a 128-bit write, read after a loop's back edge
+# or a call.** The program says whether its own loops came out right, and
+# `block_oracle` compares every straight run of it with the original's.
+UPPER_OUT = $(BUILD_DIR)/upper.exe $(BUILD_DIR)/upper-sse.exe \
+            $(BUILD_DIR)/upper.asm $(BUILD_DIR)/upper.log
+
+check-upper: fixture/mingw/upper.c tool/block_oracle.py tool/block_sweep.c \
+             | $(BUILD_DIR)
+	@command -v wine >/dev/null 2>&1 || \
+		{ echo "check-upper: wine is not installed"; exit 1; }
+	@mkdir -p $(PE_PREFIX)
+	$(WINE_CANARY)
+	@set -e; \
+	trap '$(WINE_STOP)' EXIT; \
+	$(MINGW_CC) -O2 -mavx2 -static -s -o $(BUILD_DIR)/upper.exe $<; \
+	objdump -d -j .text $(BUILD_DIR)/upper.exe > $(BUILD_DIR)/upper.asm; \
+	./anti-avx $(BUILD_DIR)/upper.exe $(BUILD_DIR)/upper-sse.exe \
+		> $(BUILD_DIR)/upper.log 2>&1 || \
+		{ cat $(BUILD_DIR)/upper.log; exit 1; }; \
+	$(WINE_ENV) timeout 120 wine $(BUILD_DIR)/upper-sse.exe \
+		>> $(BUILD_DIR)/upper.log 2>&1 && got=0 || got=$$?; \
+	test $$got = 77 || \
+		{ echo "check-upper: exited $$got, want 77"; exit 1; }
+	$(PYTHON) tool/block_oracle.py $(BUILD_DIR)/upper.exe \
+	          $(BUILD_DIR)/upper-sse.exe $(BUILD_DIR)/upper.asm $(BUILD_DIR)
+
+# Every straight run of the game and of its rewrite, both under qemu. Any
+# other image goes to `tool/block_oracle.py` by hand, which says how.
+check-blocks: $(DETOURED) $(LISTING)
+	$(PYTHON) tool/block_oracle.py $(TARGET) $(DETOURED) $(LISTING) \
+	          $(BUILD_DIR)
+
 # **The same programs, to be run on real Windows.** Every gate here runs a
 # rewritten program under wine, whose loader and unwinder are wine's, and
 # Windows' did not do what wine's had (Finding 397). Copy the folder this
@@ -2464,7 +2496,7 @@ clean:
 	      $(addprefix $(BUILD_DIR)/windows-kit/,$(WINDOWS_KIT) run.cmd) \
 	      $(BUILD_DIR)/elsewhere.exe $(BUILD_DIR)/elsewhere-sse.exe \
 	      $(BUILD_DIR)/elsewhere.log \
-	      $(FORMS_OUT) $(CLAIM_OUT) $(NEWER_OUT) $(BUILD_DIR)/folder.log \
+	      $(FORMS_OUT) $(CLAIM_OUT) $(NEWER_OUT) $(UPPER_OUT) $(BUILD_DIR)/folder.log \
 	      $(BUILD_DIR)/folder-in/game.exe $(BUILD_DIR)/folder-in/plain.exe \
 	      $(BUILD_DIR)/folder-in/bin/lib.dll $(BUILD_DIR)/folder-out/game.exe \
 	      $(BUILD_DIR)/folder-out/bin/lib.dll \
@@ -2520,6 +2552,8 @@ help:
 	@echo '  check-reach whether an image needs the rewrite, on a known pair'
 	@echo '  check-claim a program that refuses to start without AVX2'
 	@echo '  check-newer VEX newer than AVX2 is left where it is'
+	@echo '  check-upper an upper half cleared before a loop or a call'
+	@echo '  check-blocks every straight run of the game against its rewrite'
 	@echo '  scan        reproduce project.md from $$(TARGET) into $$(BUILD_DIR)'
 	@echo '  coverage    which VEX sites have a lowering rule, and the gaps'
 	@echo '  disassemble ddisasm over $$(TARGET), under prlimit bounds'
