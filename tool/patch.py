@@ -128,6 +128,38 @@ import scalar			# noqa: E402
 REX_PREFIX = re.compile(r"^rex(\.[RXBW]+)?$")
 
 
+# **VEX instructions newer than AVX2**, by (map,
+# opcode): AVX-VNNI and its INT8 and INT16 kin, AVX-IFMA, AVX-NE-CONVERT,
+# SHA512, SM3, SM4, CMPccXADD, AMX and GFNI. No AVX2 baseline licenses one, so a
+# program holds them behind a test of its own, as it does AVX-512, and they
+# are left alone as that is. Taking the prefix off most of them leaves bytes
+# that are no instruction. VAES and VPCLMULQDQ are not here: their halves
+# are AES-NI's and PCLMULQDQ's, which the older CPU has. Finding 408.
+NEWER = frozenset(
+	[(2, op) for op in (0x49, 0x4B, 0x50, 0x51, 0x52, 0x53, 0x5C, 0x5E, 0x6C,
+	                    0x72, 0xB0, 0xB1, 0xB4, 0xB5, 0xCB, 0xCC, 0xCD, 0xD2,
+	                    0xD3, 0xDA)]
+	+ [(2, op) for op in range(0xE0, 0xF0)]
+	+ [(2, 0xCF), (3, 0xCE), (3, 0xCF), (3, 0xDE)])
+
+
+def newer_than_avx2(encoding):
+	return len(encoding) > 4 and encoding[0] == 0xC4 \
+		and (encoding[1] & 0x1F, encoding[3]) in NEWER
+
+
+def spelled(encoding, mnemonic, operands):
+	"""The mnemonic and operands every rule is to see.
+
+	objdump writes `{vex} vpdpbusd` for a form that EVEX has as well and
+	`vpdpbssd` for one it has not. The first reads as a mnemonic nothing
+	has a rule for, which is right; so both are given it.
+	"""
+	if newer_than_avx2(encoding) and mnemonic not in ("{vex}", "(bad)"):
+		return "{vex}", f"{mnemonic} {operands}"
+	return mnemonic, operands
+
+
 def parse_listing(path):
 	"""Yield (address, encoding, mnemonic, operands) from an objdump listing.
 
@@ -200,6 +232,7 @@ def parse_listing(path):
 			rest = operands.split(None, 1)
 			mnemonic = rest[0]
 			operands = rest[1] if len(rest) > 1 else ""
+		mnemonic, operands = spelled(encoding, mnemonic, operands)
 		pending = [address, bytearray(encoding), mnemonic, operands]
 	if pending is not None:
 		yield (pending[0], bytes(pending[1]), pending[2], pending[3])

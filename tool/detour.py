@@ -6604,7 +6604,10 @@ def span_operand_shape(vex, tail, operands, tracked, mnemonic=None):
 		# Finding 273.
 		return ("immreg3", canonical_ymm(fields[3]),
 		        canonical_ymm(fields[1]), canonical_ymm(fields[2]))
-	if len(fields) == 4 and len(wide) == 4:
+	# By name, not by shape: FMA4's `vfmaddpd` names four ymm registers too,
+	# and came out as a `blendvpd` nothing refused. Finding 408.
+	if len(fields) == 4 and len(wide) == 4 \
+			and mnemonic in ("vblendvps", "vblendvpd", "vpblendvb"):
 		# **`vblendvps %ymmM,%ymmS2,%ymmS1,%ymmD`** -- four ymm and no
 		# immediate, the case the note above held out. The mask is a
 		# REGISTER and SSE's `blendvps` reads it only from the implicit
@@ -12652,6 +12655,7 @@ def parse_with_comments(listing):
 			rest = operands.split(None, 1)
 			mnemonic = rest[0]
 			operands = rest[1] if len(rest) > 1 else ""
+		mnemonic, operands = inplace.spelled(encoding, mnemonic, operands)
 		pending = [address, bytearray(encoding), mnemonic, operands, comment]
 	if pending is not None:
 		yield (pending[0],) + exchanged(bytes(pending[1]), pending[2],
@@ -13650,9 +13654,9 @@ def report_left(addresses, instructions):
 	a test the program makes keeps it away, which is not known here. Bytes
 	in a switch table or a data island only decode as one: Starfield's five.
 	In a
-	function that holds AVX-512 it has made one: nobody compiles those
-	without, and every mask register move there is a VEX instruction.
-	Finding 402.
+	function that holds AVX-512, or VEX newer than AVX2, it has made one:
+	nobody compiles those without, and every mask register move there is a
+	VEX instruction. Findings 402 and 408.
 	"""
 	def holding(ranges):
 		starts = [low for low, _high in ranges]
@@ -13665,7 +13669,9 @@ def report_left(addresses, instructions):
 	unentered, code = holding(UNENTERED), holding(CODE_RANGES)
 	islands = data_islands(instructions)
 	tested = {code(row[0]) for row in instructions
-	          if row[1][:1] == b"\x62" and row[2] != "(bad)"} - {None}
+	          if row[2] != "(bad)" and (
+	          row[1][:1] == b"\x62" or inplace.newer_than_avx2(row[1]))} \
+		- {None}
 	data, dead, wide, live = [], [], [], []
 	for address in sorted(addresses):
 		(data if in_switch_data(address, address + 1)
@@ -13677,7 +13683,7 @@ def report_left(addresses, instructions):
 		      f"the bytes of a table or a constant, first 0x{data[0]:x}")
 	if wide:
 		print(f"verify: LEFT -- {len(wide):,} VEX instruction(s) in "
-		      f"functions that hold AVX-512, first 0x{wide[0]:x}")
+		      f"functions that hold AVX-512 or VEX newer than AVX2, first 0x{wide[0]:x}")
 	if dead:
 		print(f"verify: LEFT -- {len(dead):,} VEX instruction(s) in code "
 		      f"nothing in the image refers to, first 0x{dead[0]:x}")

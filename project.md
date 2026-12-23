@@ -14190,6 +14190,30 @@ number that is easy to compute is not thereby the number the claim needs.
 **`make check` was green throughout.** Nothing in the suite exercises a borrowing run with a
 clashing passenger, which is why the fixture had to come from outside it.
 
+### Finding 408 -- one routine for a newer CPU, and the whole image was refused
+
+**An AVX2 baseline does not stop a program holding code for more than AVX2.** Crypto and
+neural network libraries carry VAES, GFNI, AVX-VNNI, AVX-IFMA and SHA512 kernels behind tests
+of their own, and one linked into a game is part of its `.text`. All of them are VEX. The
+256-bit lowering takes the prefix off what it has no rule against, and `vpdpbssd` without its
+prefix is `f2 0f 38 50`, no instruction: `verify` refused the image, for code the old CPU never
+reaches. `vpdpbusd` got away because objdump writes it `{vex} vpdpbusd`, which nothing has a
+rule for, unless a neighbour's window took it along.
+
+`patch.NEWER` lists them by opcode and `spelled` gives all of them objdump's `{vex}` name, in
+both listing parsers. They stay as they are, as EVEX does, and `verify` counts them with it:
+a function that holds one has been tested for. VAES and VPCLMULQDQ are lowered as before, their
+halves being instructions a Westmere has. `make check-newer`: eight such routines in one
+program, refused by the old tool with six undecodable sequences; now six are left, two
+lowered, and the program's own AVX2 work comes out right.
+
+**Then every VEX.256 opcode was tried against its own bytes without the prefix**, 2,244 forms
+over the three maps, to find what else the lowering has no rule against. That led to FMA4,
+AMD's FMA of four operands, which OpenBLAS's Bulldozer kernels use. `vfmaddpd` names four ymm
+registers, the unit classifier took any such instruction for `vblendvpd`, and **it came out as
+`blendvpd` with `verify` passing**: a wrong answer, though only for a CPU that has AVX. The
+classifier asks for the three blends by name now, and `check-newer` counts the FMA4 left.
+
 ### Finding 407 -- a program that asks first refuses, however well it is rewritten
 
 **Every VEX instruction can be lowered and the program still not start**, because it reads

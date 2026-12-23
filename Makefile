@@ -81,7 +81,7 @@ DEPS       = $(OBJS:.o=.d) $(TEST_OBJS:.o=.d)
         check-f16c \
         check-f16c-exhaustive check-f16c-oracle check-fmaddsub check-permil \
         check-isa check-mingw windows-kit check-integers check-scalar \
-        check-forms check-reach check-claim \
+        check-forms check-reach check-claim check-newer \
         scan report \
         coverage disassemble patch patch-plan patch-verify detour bench outside \
         placement check-aliasing check-lowering scratch-check check-pe \
@@ -2106,6 +2106,34 @@ check-claim: $(BUILD_DIR)/claims-kept.exe $(BUILD_DIR)/claims-sse.exe \
 	done
 	@echo "check-claim: a program that wants AVX2 starts, and only when asked"
 
+# **Routines for CPUs newer than AVX2, behind the program's own tests**:
+# what SSE has nothing for stays where it is and the rest is rewritten.
+NEWER_OUT = $(BUILD_DIR)/newer.exe $(BUILD_DIR)/newer-sse.exe \
+            $(BUILD_DIR)/newer.log
+
+check-newer: fixture/mingw/newer.c | $(BUILD_DIR)
+	@command -v wine >/dev/null 2>&1 || \
+		{ echo "check-newer: wine is not installed"; exit 1; }
+	@mkdir -p $(PE_PREFIX)
+	$(WINE_CANARY)
+	@set -e; \
+	trap '$(WINE_STOP)' EXIT; \
+	$(MINGW_CC) -O2 -mavx2 -static -s -o $(BUILD_DIR)/newer.exe $<; \
+	./anti-avx $(BUILD_DIR)/newer.exe $(BUILD_DIR)/newer-sse.exe \
+		> $(BUILD_DIR)/newer.log 2>&1 || \
+		{ cat $(BUILD_DIR)/newer.log; exit 1; }; \
+	grep -q "LEFT -- 6 VEX .* newer than AVX2" $(BUILD_DIR)/newer.log || \
+		{ echo "check-newer: the six it must leave are not reported"; \
+		  cat $(BUILD_DIR)/newer.log; exit 1; }; \
+	test "$$(objdump -d $(BUILD_DIR)/newer-sse.exe | \
+		grep -cE 'vfn?maddpd .*ymm.*ymm.*ymm.*ymm')" = 2 || \
+		{ echo "check-newer: AMD's FMA4 was rewritten"; exit 1; }; \
+	$(WINE_ENV) timeout 120 wine $(BUILD_DIR)/newer-sse.exe \
+		>> $(BUILD_DIR)/newer.log 2>&1 && got=0 || got=$$?; \
+	test $$got = 77 || \
+		{ echo "check-newer: exited $$got, want 77"; exit 1; }
+	@echo "check-newer: VEX newer than AVX2 is left alone, and the rest runs"
+
 # **The same programs, to be run on real Windows.** Every gate here runs a
 # rewritten program under wine, whose loader and unwinder are wine's, and
 # Windows' did not do what wine's had (Finding 397). Copy the folder this
@@ -2436,7 +2464,7 @@ clean:
 	      $(addprefix $(BUILD_DIR)/windows-kit/,$(WINDOWS_KIT) run.cmd) \
 	      $(BUILD_DIR)/elsewhere.exe $(BUILD_DIR)/elsewhere-sse.exe \
 	      $(BUILD_DIR)/elsewhere.log \
-	      $(FORMS_OUT) $(CLAIM_OUT) $(BUILD_DIR)/folder.log \
+	      $(FORMS_OUT) $(CLAIM_OUT) $(NEWER_OUT) $(BUILD_DIR)/folder.log \
 	      $(BUILD_DIR)/folder-in/game.exe $(BUILD_DIR)/folder-in/plain.exe \
 	      $(BUILD_DIR)/folder-in/bin/lib.dll $(BUILD_DIR)/folder-out/game.exe \
 	      $(BUILD_DIR)/folder-out/bin/lib.dll \
@@ -2491,6 +2519,7 @@ help:
 	@echo '              a Haswell build of real C++, rewritten and run'
 	@echo '  check-reach whether an image needs the rewrite, on a known pair'
 	@echo '  check-claim a program that refuses to start without AVX2'
+	@echo '  check-newer VEX newer than AVX2 is left where it is'
 	@echo '  scan        reproduce project.md from $$(TARGET) into $$(BUILD_DIR)'
 	@echo '  coverage    which VEX sites have a lowering rule, and the gaps'
 	@echo '  disassemble ddisasm over $$(TARGET), under prlimit bounds'

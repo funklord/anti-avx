@@ -132,7 +132,11 @@ program's data first wherever it would otherwise name it that way, and
 the verifier refuses an image where it does not. The operands left are
 the rewrite's own per-thread slots, aligned because the rewrite declares
 the alignment in the image's TLS directory, which wine and Windows 11
-both honour. And where the default FMA lowering has
+both honour. The result is for a CPU
+without AVX and is not meant to be run on a newer one: code for AVX-512
+and the like is left as it is, the AVX2 code beside it is not, and a CPU
+that passes the program's own test for it would run the mixture. And
+where the default FMA lowering has
 one spare register, its product of two NaNs can carry the other NaN's
 payload than the hardware's.
 
@@ -317,6 +321,7 @@ make check-mingw  gcc and clang -mavx2 builds, a DLL among them, rewritten,
                   against their SSE builds under wine, and single FMA
                   rewritten both ways against fmaf and a multiply and add
 make check-claim  a program that refuses to start without AVX2
+make check-newer  VEX newer than AVX2, which is left where it is
 make check-fma    --fma=exact against the original FMA, run under qemu
 make hooks        install the commit-msg hook into .git/hooks
 make help         every target
