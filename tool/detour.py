@@ -7358,12 +7358,22 @@ def lower_ymm_span(entries, base, helper, at, pool, block=None,
 			# live. See `CLEARING_WRITERS`. Finding 335.
 			if block is None or slot is None:
 				return refuse("a slot-clearing writer has no block")
-			fixed = moved_instruction(moved, at + len(body), pool,
-			                          clearing=True)
-			if fixed is None:
-				return refuse("slot-clearing writer cannot be moved")
-			body += fixed
-			body += span_slot_zero(base, slot, block)
+			#
+			# **`vzeroupper` is one too**, of every register a reader
+			# needs cleared, and nothing else is left of it. LAME reads
+			# ymm0 at 256 bits where one path loads it and another comes
+			# from a `vzeroupper`; no window took that one, it stayed VEX
+			# and faulted. Finding 413.
+			if mnemonic != "vzeroupper":
+				fixed = moved_instruction(moved, at + len(body), pool,
+				                          clearing=True)
+				if fixed is None:
+					return refuse("slot-clearing writer cannot be moved")
+				body += fixed
+				body += span_slot_zero(base, slot, block)
+				continue
+			for register in sorted(CLEARING_WRITERS.get(address, ())):
+				body += span_slot_zero(base, shadow_index(register), block)
 			continue
 		vex = inplace.decode_vex(encoding)
 		if vex is None or not vex["L"]:
@@ -10108,6 +10118,7 @@ def unit_candidate(instructions, plain, index, blocked, home,
 	fma_span = (mnemonic in FMA_SPAN_FORMS
 	            and shape[0] in FMA_SPAN_SHAPES)
 	if mnemonic in NO_LEGACY_FORM and not fma_span \
+			and not (narrow and mnemonic == "vzeroupper") \
 			and (mnemonic, shape[0]) not in EMITTED_AS and (
 			shape[0] not in SLOT_SHAPES
 			or shape[0] in NARROWED_SLOT_SHAPES
@@ -16731,6 +16742,7 @@ def selftest():
 	failures += extract_selftest()
 	failures += spill_slot_selftest()
 
+	failures += stub_check.selftest()
 	if failures:
 		# **Not "lowerings".** Every selftest above adds to this counter,
 		# so a failure in any of them was reported as a wrong lowering --

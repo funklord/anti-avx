@@ -20,8 +20,12 @@ That rule is not a guess about what the rewriter does; it is what the
 rewriter's own guarantee reduces to here. A same-length lowering changes
 the VEX site and nothing else. A detour writes a five-byte jump over a site
 at least five bytes long, so it changes that site and nothing else. A
-*widened* window is the one shape that reaches past its site, and reaching
-past a site inside a feature test is exactly the thing this refuses.
+*widened* window is the one shape that reaches past its site, and what it
+took along has to be found in its stub: the same bytes, or the same
+operation on the same target, in the order they had. `cpuid` and `xgetbv`
+may not move at all. This refused every such window until zstd, whose
+threads test the CPU in a function with a four-byte site in it, was refused
+whole for a `mov` that stood in the stub unchanged. Finding 413.
 
 Measured on the shipped pair: ten functions hold the 34 sites, 1,346
 instructions between them, 24 of which differ, and every one of the 24 is
@@ -63,6 +67,8 @@ import scalar
 # disassembler that renames one cannot hide a site, and a byte pattern
 # sitting inside some other instruction cannot invent one.
 FEATURE_OPCODES = {b"\x0f\xa2": "cpuid", b"\x0f\x01\xd0": "xgetbv"}
+# How far on in a stub the next instruction a window took along is looked for.
+STUB_REACH = 400
 # What the shipped image holds. A count that has moved means the binary
 # gained or lost a feature test, and the manifest below is describing
 # something else -- which is a finding, not a pass.
@@ -280,6 +286,73 @@ def differing(original, patched, raddr, vaddr, instructions):
 	return moved, illegal, stray
 
 
+def same_operation(encoding, address):
+	"""`[(bytes, target or None)]`: how `encoding` may stand in a stub, the
+	displacement left off and its target given where it has one that a move
+	changes. objdump is not asked: a wrong guess finds nothing, and what is
+	not found is refused."""
+	ways = [(encoding, None)]
+	end = address + len(encoding)
+	if len(encoding) == 2 and 0x70 <= encoding[0] <= 0x7F:
+		ways.append((bytes([0x0F, encoding[0] + 0x10]),
+		             end + int.from_bytes(encoding[1:], "little",
+		                                  signed=True)))
+	elif len(encoding) >= 5:
+		# `call`, `jmp`, a near condition, or a RIP operand put last.
+		ways.append((encoding[:-4],
+		             end + int.from_bytes(encoding[-4:], "little",
+		                                  signed=True)))
+	return ways
+
+
+def stub_of(patched, address, vaddr, raddr, stubs):
+	"""`(bytes, address)` from where the window at `address` jumps to, or
+	None where no jump into the stub section stands there."""
+	low, high, offset = stubs
+	for _hop in range(2):
+		at = raddr + address - vaddr
+		size = {0xE9: 4, 0xEB: 1}.get(patched[at])
+		if size is None:
+			return None
+		address += 1 + size + int.from_bytes(
+			patched[at + 1:at + 1 + size], "little", signed=True)
+		if low <= address < high:
+			return patched[offset + address - low:offset + high - low], address
+	return None
+
+
+def carried(patched, rows, vaddr, raddr, stubs):
+	"""The addresses of the `rows` of a guard span that are not where they
+	were and stand in the stub of the window that took them, in order."""
+	found, stub, at = set(), None, 0
+	for address, encoding, _text in rows:
+		here = raddr + address - vaddr
+		if patched[here:here + len(encoding)] == encoding:
+			stub = None
+			continue
+		opened = stub_of(patched, address, vaddr, raddr, stubs)
+		if opened is not None:
+			stub, at = opened, 0
+		if stub is None or encoding in FEATURE_OPCODES:
+			continue
+		body, base = stub
+		best = None
+		for lead, target in same_operation(encoding, address):
+			spot = body.find(lead, at, at + STUB_REACH)
+			while spot >= 0 and target is not None:
+				end = spot + len(lead) + 4
+				if base + end + int.from_bytes(body[end - 4:end], "little",
+				                               signed=True) == target:
+					break
+				spot = body.find(lead, spot + 1, at + STUB_REACH)
+			if spot >= 0 and (best is None or spot < best[0]):
+				best = spot, spot + len(lead) + (4 if target is not None else 0)
+		if best is not None:
+			found.add(address)
+			at = best[1]
+	return found
+
+
 def unclaimed(image, sites, shift):
 	"""[(address, name)] of the feature tests still where they were."""
 	bytes_of = {name: encoding for encoding, name in FEATURE_OPCODES.items()}
@@ -355,7 +428,10 @@ def check(original_path, patched_path, listing):
 	print(f"isa_guard: {len(sites)} cpuid/xgetbv sites in {len(spans)} "
 	      f"functions, {inspected:,} instructions compared")
 
-	moved_total, illegal_total, stray_total = 0, 0, 0
+	moved_total, illegal_total, stray_total, carried_total = 0, 0, 0, 0
+	section = detour.section_named(patched, detour.SECTION_NAME)
+	stubs = None if section is None else (
+		base + section[0], base + section[0] + section[3], section[2])
 	if scalar.CLAIM:
 		# **The rule turns round.** Every test has to have been moved: one
 		# left as it was contradicts the rest, and an `xgetbv` left behind
@@ -376,6 +452,10 @@ def check(original_path, patched_path, listing):
 	for (low, high), rows in ([] if scalar.CLAIM else sorted(spans.items())):
 		moved, illegal, stray = differing(original, patched, raddr, vaddr,
 		                                  rows)
+		if illegal and stubs is not None:
+			along = carried(patched, rows, vaddr, raddr, stubs)
+			carried_total += sum(row[0] in along for row in illegal)
+			illegal = [row for row in illegal if row[0] not in along]
 		moved_total += len(moved)
 		illegal_total += len(illegal)
 		stray_total += len(stray)
@@ -394,7 +474,9 @@ def check(original_path, patched_path, listing):
 	problems += illegal_total + stray_total
 	if not illegal_total and not stray_total and not scalar.CLAIM:
 		print(f"isa_guard: {moved_total} instruction(s) differ inside those "
-		      f"functions, every one VEX-encoded")
+		      f"functions, every one VEX-encoded"
+		      + (f" but {carried_total} that a window took along and its stub "
+		         f"holds" if carried_total else ""))
 
 	# The 512-bit half. EVEX must come through untouched.
 	changed = [row for row in evex

@@ -14190,6 +14190,30 @@ number that is easy to compute is not thereby the number the claim needs.
 **`make check` was green throughout.** Nothing in the suite exercises a borrowing run with a
 clashing passenger, which is why the fixture had to come from outside it.
 
+### Finding 413 -- three faults a corpus of Haswell builds found
+
+**Bullet, Box2D, LAME, zstd, Opus, QuickJS and Lua, built from Debian's source for Haswell**,
+rewritten and compared with their SSE builds. One crashed and two were refused.
+
+- **LAME: a `vzeroupper` is a clearing writer too.** ymm0 is read at 256 bits where one way in
+  loads it and another ends in `vzeroupper` and a jump, so the `vzeroupper` owes ymm0's slot a
+  zero (Finding 335). The unit emitter knew only writes with an SSE form, so it stayed VEX in
+  live code, 25 of them. It now becomes the clearing of every slot it owes. Fixture
+  `clearpath`: 77, and 29 without it.
+- **zstd: `isa_guard` let only VEX change in a function that asks the CPU what it can do.** Its
+  threads do that beside a four-byte site whose window took a `mov` along. What a window took
+  is now allowed where its stub holds it, the same bytes or the same operation on the same
+  target, in order; `cpuid` and `xgetbv` may still not move. Fixture `guardcarry`.
+- **Opus: `stub_check` asked every way out of a stub about all the stub ever borrows.** Its
+  `ja` leaves before the `vminss` after it borrows xmm13. Each exit is now asked about what is
+  ruined by then; `selftest` has the same stub with the two swapped, refused. Fixture
+  `exitfirst`.
+
+Rewritten again, zstd goes 10,534 to 0 and Opus 25,022 to 1, neither refused, LAME 13,947 to
+3 from 25. `block_oracle` finds nothing wrong in LAME, and in the others nine runs that read
+memory by an index or a stack pointer the program cannot have there, or that differ in home
+space nobody reads.
+
 ### Finding 412 -- the end of a window is padding too, and the oracle's false alarms
 
 **clang's `ggml_vec_dot_f32` died on its first short vector.** For fewer than 32 elements it

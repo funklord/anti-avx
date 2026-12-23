@@ -6780,6 +6780,114 @@ vals:	.float	30.0, 47.0, 0, 0, 5.0, 0, 0, 0
 """)
 
 
+# **A `vzeroupper` is the zeroing on one path and a load on the other.**
+# LAME: ymm0 is read at 256 bits where one way in loads it and another ends
+# in `vzeroupper` and a jump. The `vzeroupper` has to clear ymm0's slot, and
+# no window took it, so it stayed as it was and faulted.
+#
+# 77 is the sum with nothing, 154 the sum with the stale half. Finding 413.
+PROGRAMS["clearpath"] = (77, """
+	.text
+	.globl _start
+_start:
+	subq	$40, %rsp
+	vmovups	val(%rip), %ymm0
+	testq	%rsp, %rsp
+	jne	2f
+1:
+	vaddps	val(%rip), %ymm0, %ymm1
+	vextractf128 $1, %ymm1, %xmm2
+	vcvttss2si %xmm2, %eax		/* 77 + 0 */
+	vzeroupper
+	addq	$40, %rsp
+	ret
+	nop
+2:	vzeroupper			/* three bytes, and ymm0's half to clear */
+	jmp	1b
+func_end:
+	.fill	100, 2, 0x0b0f
+	.balign	32, 0xcc
+val:	.float	1.0, 2.0, 3.0, 4.0, 77.0, 6.0, 7.0, 8.0
+""")
+
+
+# **A window in a function that asks the CPU what it can do.** The four-byte
+# `vpunpcklqdq` takes the `movq` after it along, and `isa_guard` allowed
+# nothing but VEX to change beside a `cpuid`: zstd was refused whole. The
+# `movq` stands in the stub as it was. Finding 413.
+PROGRAMS["guardcarry"] = (77, """
+	.text
+	.globl _start
+_start:
+	pushq	%rbx
+	subq	$64, %rsp
+	xorl	%eax, %eax
+	xorl	%ecx, %ecx
+	cpuid
+	movl	$30, %r9d
+	movl	$47, %r10d
+	leaq	(%rsp), %r8
+	vmovq	%r9, %xmm3
+	vmovq	%r10, %xmm2
+	vpunpcklqdq %xmm3, %xmm3, %xmm1	/* four bytes */
+	movq	%r9, 32(%r8)		/* four more, and not VEX */
+	vpaddq	%xmm1, %xmm2, %xmm0
+	vmovq	%xmm0, %rax
+	addq	32(%r8), %rax		/* 30 + 47 + 30 */
+	subq	%r9, %rax
+	addq	$64, %rsp
+	popq	%rbx
+	ret
+func_end:
+""")
+
+
+# **A stub that is left before it borrows.** The window opens at the `ja`,
+# and the `vminss` after it has its destination for a second source and so
+# borrows a register -- xmm13, the one volatile or saved nowhere that only
+# `far` reads. `far` is reached before the borrow, which `stub_check` did
+# not ask: Opus was refused whole. Finding 413.
+PROGRAMS["exitfirst"] = (27, """
+	.text
+	.globl _start
+_start:
+	subq	$40, %rsp
+	vmovss	five(%rip), %xmm3
+	vmovss	ninety(%rip), %xmm0
+	vmovss	two(%rip), %xmm4
+	vmovaps	%xmm4, %xmm1
+	vmovaps	%xmm4, %xmm2
+	vmovaps	%xmm4, %xmm5
+	.irp r,6,7,8,9,10,11,12,13,14,15
+	vmovaps	%xmm4, %xmm\\r
+	.endr
+	vcomiss	%xmm3, %xmm4
+	ja	far
+	vminss	%xmm0, %xmm3, %xmm0
+in:
+	vsubss	%xmm4, %xmm0, %xmm0
+	vaddss	%xmm1, %xmm0, %xmm0
+	vaddss	%xmm2, %xmm0, %xmm0
+	vaddss	%xmm5, %xmm0, %xmm0
+	.irp r,6,7,8,9,10,11,12,14,15
+	vaddss	%xmm\\r, %xmm0, %xmm0
+	.endr
+	vxorps	%xmm13, %xmm13, %xmm13
+	vcvttss2si %xmm0, %eax
+	addq	$40, %rsp
+	ret
+	.fill	200, 1, 0x90
+far:
+	vminss	%xmm4, %xmm13, %xmm0
+	jmp	in
+func_end:
+	.balign	4, 0xcc
+five:	.float	5.0
+ninety:	.float	90.0
+two:	.float	2.0
+""")
+
+
 # **And with no padding at all in reach**, clang's `ggml_vec_dot_f32` for
 # fewer than 32 elements: the zeroing sits between a `jmp` and a target of
 # its own, itself a target. What is in reach is the end of the window over

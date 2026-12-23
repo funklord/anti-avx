@@ -17,6 +17,7 @@ to a read, and counts the rest as not settled.
 
 import bisect
 import re
+import sys
 from collections import Counter
 
 REGISTER = re.compile(r"%[xyz]mm(\d+)$")
@@ -163,6 +164,26 @@ def ruined(body):
 	return {n for n in touched if held[f"%xmm{n}"] != n}
 
 
+def ruined_by_exit(rows):
+	"""`{address outside: registers}`: what `ruined` says of a stub's rows
+	up to each jump that leaves it, or {} where one jumps back inside and
+	the order of the rows is not the order they run in."""
+	out = {}
+	for count, (address, mnemonic, operands) in enumerate(rows):
+		words = operands.split()
+		if not mnemonic.startswith(("j", "loop")) or not words \
+				or not words[0].startswith("0x"):
+			continue
+		target = int(words[0], 16)
+		if rows[0][0] <= target <= rows[-1][0]:
+			if target <= address:
+				return {}
+			continue
+		out.setdefault(target, set()).update(
+			ruined([row[1:] for row in rows[:count]]))
+	return out
+
+
 def leaving(rows, following, positions):
 	"""`(rows run through, where control goes after them)`, the second None
 	where that is unknown.
@@ -250,10 +271,19 @@ def stub_xmm_problems(text, placed, base, size, instructions, gaps=()):
 			if what is READ and "%ymm" not in operands \
 					and first_use(register, body)[0] is WRITTEN:
 				problems.append((site, stub_at, register, site))
-		for register in sorted(ruined(body) - theirs):
+		# **Each way out is asked about what is ruined by then.** The
+		# first of a stub's jumps may leave before it borrows anything:
+		# Opus had `ja far` and then a `vminss` that borrowed xmm13, which
+		# `far` reads, and the image was refused for it. Finding 413.
+		by_exit = ruined_by_exit(rows[low:high])
+		whole = ruined(body)
+		for register in sorted(whole - theirs):
 			told["scratch registers"] += 1
 			reader, settled = (None, False) if starts_at is None else \
-				first_reader(instructions, positions, starts_at, register)
+				first_reader(instructions, positions, [
+					at for at in starts_at if at >= len(instructions)
+					or register in by_exit.get(instructions[at][0], whole)],
+					register)
 			if reader is not None:
 				problems.append((site, stub_at, register, reader))
 			elif settled:
@@ -261,3 +291,34 @@ def stub_xmm_problems(text, placed, base, size, instructions, gaps=()):
 			else:
 				told["not read on any path followed"] += 1
 	return problems, told
+
+
+def selftest():
+	"""The failures: one stub that leaves for `far` before it borrows xmm13
+	and one after, `far` being what reads it."""
+	program = [
+		(0x100, b"", "ja", "0x140"),
+		(0x102, b"", "vminss", "%xmm0,%xmm3,%xmm0"),
+		(0x106, b"", "vxorps", "%xmm13,%xmm13,%xmm13"),
+		(0x10b, b"", "ret", ""),
+		(0x140, b"", "vmovaps", "%xmm13,%xmm0"),
+		(0x145, b"", "ret", "")]
+	leave = "ja     0x140"
+	borrow = ["movaps %xmm0,%xmm13", "movaps %xmm3,%xmm0",
+	          "minss  %xmm13,%xmm0"]
+	failures = 0
+	for what, lines, wanted in (
+			("leaves before it borrows", [leave] + borrow, []),
+			("leaves after it borrowed", borrow[:1] + [leave] + borrow[1:],
+			 [(0x100, 0x1000, 13, 0x140)])):
+		text = "".join(f" {0x1000 + 8 * at:x}:\t90\t{line}\n" for at, line in
+		               enumerate(lines + ["jmp    0x106"]))
+		found, _told = stub_xmm_problems(
+			text, [(0x100, 6, 0x1000, 0x28, 0)], 0x1000, 0x28, program)
+		if found != wanted:
+			print(f"selftest: a stub that {what}: {found}", file=sys.stderr)
+			failures += 1
+	if not failures:
+		print("selftest: a stub's exit is asked about what is borrowed by "
+		      "then, and refused where it is")
+	return failures
