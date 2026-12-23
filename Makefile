@@ -115,11 +115,11 @@ style: style-tool style-source style-docs
 # is the source and tool/generated/pe.py what `situc` makes of it, so running
 # the rewriter needs no situ. This regenerates with the installed situc and
 # compares; without one it is skipped, saying so. The code came from situ
-# 1.08, so an older one is refused by name. Two lines name the situc that
+# 1.18, so an older one is refused by name. Two lines name the situc that
 # wrote it, the file's and the inlined runtime's, and are left out.
 # `make schema-write` puts new code in place.
 SITUC     ?= situc
-SITUC_MIN  = 1.08
+SITUC_MIN  = 1.18
 SCHEMA_DIR = $(BUILD_DIR)/schema
 
 schema:
