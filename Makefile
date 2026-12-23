@@ -1091,7 +1091,7 @@ PE_NAMES   = aliasing memory branch ymm zerofill unrolled crossblock riprel \
              twostore loopcopy lowwrite zerorun loophead zerochain \
              swallowjmp condbefore rspcopy longpair splat constant constloop \
              mxcsr splatrun splatop extract shadowspill regionlive \
-             tlsspill spanblock regioncarry swallowcall condswallow dataisland repairdrop conservative switchtable switchfar switchlost unalignedfixed memsrc varshift lanealias tramp trampnop unitpassstack cmpimm hammock unaligned ripstore reaim fwdhammock fwdspill shadowlea fwdalt rider stackride stackrsp permilmem stackflags stackpass chainstore leafsync closejcc cmpgt rvatable gaprun stubreaim hammockspill fwdborrow swallowicall ehstate spillcall leafcpuid unalignedfma128 unalignedfma213 negated
+             tlsspill spanblock regioncarry swallowcall condswallow dataisland repairdrop conservative switchtable switchfar switchlost unalignedfixed memsrc varshift lanealias tramp trampnop tramptail unitpassstack cmpimm hammock unaligned ripstore reaim fwdhammock fwdspill shadowlea fwdalt rider stackride stackrsp permilmem stackflags stackpass chainstore leafsync closejcc cmpgt rvatable gaprun stubreaim hammockspill fwdborrow swallowicall ehstate spillcall leafcpuid unalignedfma128 unalignedfma213 negated
 PE_SOURCES = $(PE_NAMES:%=$(BUILD_DIR)/pe-%.exe)
 PE_LISTINGS= $(PE_NAMES:%=$(BUILD_DIR)/pe-%.asm)
 PE_FIXED   = $(PE_NAMES:%=$(BUILD_DIR)/sse-%.exe)
@@ -1112,7 +1112,14 @@ TEB_SCRATCH = 0x1670
 # check-unwind claiming a handler was unreachable, both of them wine
 # refusing a prefix owned by another account. A fix that lands in one of
 # four places is a quarter of a fix.
-WINE_CANARY = @$(WINE_ENV) timeout 300 wine cmd /c exit 0 >/dev/null 2>&1 || \
+#
+# **One wineserver for the whole target.** Left to itself it goes a few
+# seconds after its last client, and between two fixtures on a machine at
+# load 160 a `wine` met it on its way out: check-pe said 1 for `chainstore`,
+# then for `riprel`, each right on every run of its own. This one stays for
+# 60 idle seconds, and `WINE_STOP` ends it sooner.
+WINE_CANARY = @$(WINE_ENV) wineserver -p60 >/dev/null 2>&1; \
+	$(WINE_ENV) timeout 300 wine cmd /c exit 0 >/dev/null 2>&1 || \
 	{ echo "$@: wine will not start with WINEPREFIX=$(PE_PREFIX)."; \
 	  echo "      Every fixture would return 1 and be reported as a"; \
 	  echo "      failure of the thing under test. Run:"; \

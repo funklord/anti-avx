@@ -14190,6 +14190,36 @@ number that is easy to compute is not thereby the number the claim needs.
 **`make check` was green throughout.** Nothing in the suite exercises a borrowing run with a
 clashing passenger, which is why the fixture had to come from outside it.
 
+### Finding 412 -- the end of a window is padding too, and the oracle's false alarms
+
+**clang's `ggml_vec_dot_f32` died on its first short vector.** For fewer than 32 elements it
+jumps to `vxorps %xmm0,%xmm0,%xmm0` at `0x1400671bd`, four bytes between a `jmp` and a target
+and itself a target, whose slot must be cleared too (Finding 402's shape). There the padding
+within reach of a `jmp rel8` was a `nop` nothing ran; here the only `nop` is run, and the
+window over the instruction before it takes it along.
+
+**That window is what is in reach.** Its jump is five bytes and the rest of it is dead, so one
+of ten or more has room for somebody else's `jmp rel32`. Which windows stand is known only
+once they are placed, so `collect` keeps the candidate in `LATE_SEATS`, and `place_stubs`
+seats each site no window covers in the end of one within reach and places again, dropping
+any whose window did not come out as it was. Not the end of a hammock, whose own slots are
+there. Fixture `tramptail`: 77, and 29 without it.
+
+**`block_oracle` over two ggml builds named 176 runs, and none of what was looked into was a
+fault.** So it now takes the slots' place from the image's TLS directory, where it had this
+one's, `0x50`; does not begin a run in the padding after a `jmp`; puts no garbage in a slot
+every writer clears; counts processor time, since its half second of wall time ran out at
+load 200; asks of every stack word that differs whether it is read; and knows that
+`vpcmpeqd` of a register with itself reads nothing.
+
+**Over both ggml builds with `--fma=exact` that leaves two runs of 12,504, and they are
+qemu's.** Both operands of a `mulsd` are NaNs there: this CPU keeps the first, as Intel says,
+and qemu 10.0.13 the one with the larger significand, the x87's rule. clang's build went from
+52 instructions left to 51, all in code nothing refers to.
+
+**`check-pe` said 1 now and then, for another fixture each time**: a `wine` that met the
+last one's server on its way out, at load 160. The wine targets now keep one server up.
+
 ### Finding 411 -- the exact FMA negated a NaN, and its oracle had been told not to look
 
 **`--fma=exact` gave a NaN the wrong sign in every negating form.** The helper flips the

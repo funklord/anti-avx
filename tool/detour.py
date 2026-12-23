@@ -9535,6 +9535,16 @@ UNIT_ALTERNATIVES = {}
 # module-level for the reason above: `place_stubs` unpacks a candidate as a
 # strict nine-tuple. Finding 331.
 TRAMPOLINE = {}
+# **And where no padding is in reach, the end of a window is.** A window's
+# own jump is five bytes and the rest of it is dead, so one of ten or more
+# has room for another site's `jmp rel32`. Which windows stand is known only
+# when they are placed, so `collect` keeps the candidate here, site ->
+# candidate, and `place_stubs` seats it. `TAIL_SLOTS` says which window
+# lends each slot: slot -> (its start, its end). Finding 412.
+LATE_SEATS = {}
+TAIL_SLOTS = {}
+TAIL_RULE = True
+TAIL_ROUNDS = 4
 # The padding slots `collect` offers, for `unit_trampoline` to ask about
 # from inside the unit ladder. Finding 352.
 UNIT_SLOTS = []
@@ -9984,6 +9994,27 @@ def seat_unit(lone, slots):
 		return None
 	TRAMPOLINE[lone[0]] = slot
 	return lone
+
+
+def unit_alone(instructions, plain, index, blocked, home, ranges, scope,
+               tls):
+	"""A unit window of a short site and nothing else, or None: one that
+	`LATE_SEATS` may hold. The census of refusals is left as it was."""
+	global UNIT_REFUSED, UNIT_EXAMPLES
+	if len(instructions[index][1]) >= 5:
+		return None
+	held = Counter(UNIT_REFUSED), {why: list(rows) for why, rows
+	                               in UNIT_EXAMPLES.items()}
+	lone = unit_candidate(instructions, plain, index, blocked, home, ranges,
+	                      scope, tls, limit=1, alone=True)
+	UNIT_REFUSED, UNIT_EXAMPLES = held
+	return lone
+
+
+def keep_late(address, found):
+	"""Hold a short candidate until the windows are placed."""
+	if TAIL_RULE and found is not None and found[4] < 5:
+		LATE_SEATS[address] = found
 
 
 def unit_candidate(instructions, plain, index, blocked, home,
@@ -14343,6 +14374,7 @@ def collect(binary, listing, context=None):
 	REGION_EXAMPLES.clear()
 	COLLECT_SEEN.clear()
 	TRAMPOLINE.clear()
+	LATE_SEATS.clear()
 	HAMMOCK.clear()
 	HAMMOCK_REAIM.clear()
 	HAMMOCK_LABELS.clear()
@@ -14610,6 +14642,9 @@ def collect(binary, listing, context=None):
 				candidates.append(lone)
 			else:
 				declined[address] = "a slot-clearing writer would not place"
+				keep_late(address, unit_alone(
+					instructions, plain, index, blocked, home, ranges, scope,
+					tls_slot_offset))
 			continue
 
 		strategy = None
@@ -15181,6 +15216,9 @@ def collect(binary, listing, context=None):
 			if lone is not None:
 				candidates.append(lone)
 				continue
+			keep_late(address, unit_alone(
+				instructions, plain, index, blocked, home, ranges, scope,
+				tls_slot_offset))
 
 		if vex["L"] and strategy is None and not needs_sequence:
 			# The reason comes from `ymm_run` itself rather than from a
@@ -15541,6 +15579,10 @@ def collect(binary, listing, context=None):
 				skipped[reason] += 1
 				declined[address] = reason
 				BACKWARD_REFUSED[(reason, back or "?")] += 1
+				if inplace.covered_by(ranges, address, len(encoding)):
+					keep_late(address, (
+						address, encoding, operands, mnemonic, len(encoding),
+						[], scratch, [], strategy))
 				# **Still a passenger, if a neighbour's window ends here.**
 				# It will sit inside that window, so it must not be a
 				# target, and it is lowered as a passenger is: plainly, or
@@ -21284,11 +21326,63 @@ def place_stubs(candidates, stub_base, spill_base=0, reasons=None,
 		first = Counter(), {}
 		out = place_once(candidates, stub_base, spill_base, first[0],
 		                 first[1], home, tls)
+	TAIL_SLOTS.clear()
+	barred = set()
+	for _round in range(TAIL_ROUNDS if TAIL_RULE and LATE_SEATS else 0):
+		# Seated from nothing each time: a stub that refused or a window
+		# that came out shorter takes its slots with it.
+		late = tail_offers(out[0], barred)
+		if not late:
+			break
+		again = Counter(), {}
+		tried = place_once(candidates + late, stub_base, spill_base,
+		                   again[0], again[1], home, tls)
+		stand = {site: window for site, window, *_rest in tried[0]}
+		astray = {found[0] for found in late
+		          if stand.get(found[0]) != found[4]
+		          or not tail_holds(stand, TRAMPOLINE[found[0]])}
+		if not astray:
+			out, first = tried, again
+			break
+		barred |= astray
+		TAIL_SLOTS.clear()
 	if reasons is not None:
 		reasons.update(first[0])
 	if detail is not None:
 		detail.update(first[1])
 	return out
+
+
+def tail_holds(stand, slot):
+	"""Whether the window that lends `slot` is placed as it was."""
+	start, end = TAIL_SLOTS[slot]
+	return stand.get(start) == end - start
+
+
+def tail_offers(placed, barred):
+	"""Candidates for sites no window covers, seated in windows' ends.
+
+	Not in the end of a window that holds branch targets of its own: its
+	jumps' labels and slots are there already (`HAMMOCK_FORWARD`).
+	"""
+	spans = sorted((site, site + window)
+	               for site, window, _at, _size, _prologue in placed)
+	lent = [[low + 5, high, low + 5] for low, high in spans
+	        if high - low >= 10 and low not in HAMMOCK
+	        and low not in HAMMOCK_REAIM and low not in HAMMOCK_FORWARD]
+	offers = []
+	for address, found in sorted(LATE_SEATS.items()):
+		if address in barred or inside_spans(spans, address) \
+				or inside_spans(spans, address + found[4] - 1):
+			continue
+		slot = take_trampoline(lent, address)
+		if slot is None:
+			continue
+		holder = spans[bisect.bisect_right(spans, (slot, float("inf"))) - 1]
+		TRAMPOLINE[address] = slot
+		TAIL_SLOTS[slot] = holder
+		offers.append(found)
+	return offers
 
 
 def whole_offers(placed):
@@ -21957,6 +22051,7 @@ def apply_all(binary, listing, output):
 		if any(address in taken for address in range(low, high - 4)):
 			there = raddr + (low - vaddr)
 			data[there:there + high - low] = b"\xcc" * (high - low)
+	tails = {}
 	for site, window, stub_address, _length, _prologue in placed:
 		offset = raddr + (site - vaddr)
 		if window < 5:
@@ -21965,8 +22060,7 @@ def apply_all(binary, listing, output):
 			data[offset:offset + window] = (
 				bytes([0xEB, (slot - (site + 2)) & 0xFF])
 				+ inplace.nop_padding(window - 2))
-			there = raddr + (slot - vaddr)
-			data[there:there + 5] = encode_jump(slot + 5, stub_address)
+			tails[slot] = stub_address
 			continue
 		jump = encode_jump(site + 5, stub_address)
 		pad = window - 5
@@ -21999,6 +22093,22 @@ def apply_all(binary, listing, output):
 			at = raddr + (one - vaddr) + length - 4
 			data[at:at + 4] = (label - (one + length)).to_bytes(
 				4, "little", signed=True)
+	# **The slots last**, since one in the end of a window is written over
+	# by that window where it comes later. What is left between them is
+	# padded again, for the reason above. Finding 412.
+	for start, end in sorted(set(TAIL_SLOTS.values())):
+		at = start + 5
+		for slot in sorted(one for one in TAIL_SLOTS
+		                   if TAIL_SLOTS[one] == (start, end)) + [end]:
+			there = raddr + (at - vaddr)
+			data[there:there + slot - at] = inplace.nop_padding(slot - at)
+			at = slot + 5
+	for slot, stub_address in tails.items():
+		there = raddr + (slot - vaddr)
+		data[there:there + 5] = encode_jump(slot + 5, stub_address)
+	if TAIL_SLOTS:
+		print(f"apply: {len(TAIL_SLOTS):,} short site(s) jump through the end "
+		      f"of a window within reach")
 
 	# **Before the section is made, because both change the blob.** The
 	# table names every placeholder by RVA and the callback is appended

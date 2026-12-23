@@ -6,7 +6,8 @@
  * builds this, writes the list and runs both images under qemu.
  *
  * A line of the list is: start, end, pointer mask, index mask, seed,
- * mask of the upper halves to clear, trials.
+ * mask of the upper halves to clear, mask of those whose slot is clear too,
+ * trials.
  */
 #define _GNU_SOURCE
 #include <asm/prctl.h>
@@ -27,7 +28,7 @@
 #define STACK ((unsigned char *)0x20000000)
 #define STACK_SIZE (1 << 17)
 #define TEB_AT ((unsigned char *)0x38000000)
-#define SLOTS_AT 0x50
+/* SLOTS_AT, ymm0's slot in the per-thread block, comes from the caller. */
 #define WORDS(size) ((size) / 8)
 
 /* Numbered as the instruction set numbers them; 4 is rsp. */
@@ -307,7 +308,7 @@ int main(int argc, char **argv)
 	struct sigaction action = { .sa_sigaction = caught,
 	                            .sa_flags = SA_ONSTACK | SA_NODEFER
 	                                        | SA_SIGINFO };
-	int fatal[] = { SIGSEGV, SIGBUS, SIGFPE, SIGILL, SIGALRM, SIGTRAP };
+	int fatal[] = { SIGSEGV, SIGBUS, SIGFPE, SIGILL, SIGVTALRM, SIGTRAP };
 	for (size_t i = 0; i < sizeof fatal / sizeof *fatal; i++)
 		sigaction(fatal[i], &action, NULL);
 
@@ -322,10 +323,11 @@ int main(int argc, char **argv)
 		for (size_t i = 0; i < WORDS(STACK_SIZE); i++)
 			stack[i] = pristine_stack[i] = content(PASS[pass].stack);
 		rewind(list);
-		unsigned long long start, end, pointers, indices, seed, clear;
+		unsigned long long start, end, pointers, indices, seed, clear, zero;
 		int trials;
-		while (fscanf(list, "%llx %llx %llx %llx %llx %llx %d", &start, &end,
-		                      &pointers, &indices, &seed, &clear, &trials) == 7) {
+		while (fscanf(list, "%llx %llx %llx %llx %llx %llx %llx %d", &start, &end,
+		                      &pointers, &indices, &seed, &clear, &zero,
+		                      &trials) == 8) {
 			unsigned char *stop = (unsigned char *)end, kept = *stop;
 			*stop = 0xcc;
 			for (volatile int trial = 0; trial < trials; trial++) {
@@ -356,16 +358,18 @@ int main(int argc, char **argv)
 					 * rewrite that trusts the slot here is wrong. */
 					if (clear >> i & 1)
 						half[2] = half[3] = 0;
+					if (zero >> i & 1)
+						memset(block + SLOTS_AT + 16 * i, 0, 16);
 				}
 				in_target = start;
 				struct itimerval timer = { .it_value = { 0, 500000 } };
 				struct itimerval off = { { 0, 0 }, { 0, 0 } };
 				int sig = sigsetjmp(escape, 1);
 				if (sig == 0) {
-					setitimer(ITIMER_REAL, &timer, NULL);
+					setitimer(ITIMER_VIRTUAL, &timer, NULL);
 					enter();
 				}
-				setitimer(ITIMER_REAL, &off, NULL);
+				setitimer(ITIMER_VIRTUAL, &off, NULL);
 				uint64_t in_arena = changes(arena, pristine_arena,
 				                            WORDS(ARENA_SIZE))
 				                    + take_pages();

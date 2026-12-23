@@ -22,6 +22,9 @@ the flags where the run ends in a conditional jump, and the registers. A
 register alone may differ, where the rewrite borrowed one whose value
 nobody reads; those are followed to their next use before they count.
 
+A difference between two NaNs may be qemu's: where both operands of an SSE
+instruction are NaNs, the CPU keeps the first and qemu 10.0 the larger.
+
 Not covered, and counted: a run whose start or end lies inside a window,
 and one that faults in the original on every trial.
 
@@ -101,11 +104,13 @@ def roles(rows):
 
 
 def cleared(rows, index, context):
-	"""A mask of the registers whose upper half this run reads and every
-	way to it has cleared: the original always finds zeroes there, and a
-	rewrite may put them there itself and not look at the slot."""
-	instructions, blocked, sources = context
-	mask, written = 0, set()
+	"""Two masks of registers. The upper half of the first this run reads
+	and every way to it has cleared: the original always finds zeroes there,
+	and a rewrite may put them there itself and not look at the slot. The
+	second are those of the first whose every writer clears the slot too, as
+	it does where another reader needs that: the slot holds zeroes then."""
+	instructions, blocked, sources, clearing = context
+	mask, zero, written = 0, 0, set()
 	for _address, _encoding, mnemonic, operands in rows:
 		for field in detour.upper_half_sources(mnemonic, operands):
 			if field in written:
@@ -115,22 +120,29 @@ def cleared(rows, index, context):
 				instructions, index, field, blocked, sources)
 			if narrow and not others:
 				mask |= 1 << int(field[4:])
+				if all(field in clearing.get(instructions[one][0], ())
+				       for one in narrow):
+					zero |= 1 << int(field[4:])
 		last = inplace.split_operands(operands)[-1:]
 		if last and re.fullmatch(r"%[xy]mm\d+", last[0]):
 			written.add("%ymm" + last[0][4:])
-	return mask
+	return mask, zero
 
 
-def runs(instructions):
+def runs(instructions, blocked):
 	"""Lists of rows, each from a place control can arrive at to the next
-	instruction that transfers it, that one last."""
+	instruction that transfers it, that one last. What follows a `jmp` or a
+	`ret` is one only where something names it: it may be padding."""
 	at = {row[0]: i for i, row in enumerate(instructions)}
 	starts = set()
 	for i, (_address, _encoding, mnemonic, operands) in enumerate(
 			instructions):
 		if not ENDS.match(mnemonic):
 			continue
-		starts.add(i + 1)
+		if not mnemonic.startswith(("jmp", "ret", "ud2")) \
+				or i + 1 < len(instructions) \
+				and instructions[i + 1][0] in blocked:
+			starts.add(i + 1)
 		target = operands.split()[0] if operands else ""
 		if target.startswith("0x"):
 			starts.add(at.get(int(target, 16), 0))
@@ -207,10 +219,9 @@ def differences(a, b, tested):
 	out = []
 	if a["arena"] != b["arena"]:
 		out.append("memory")
-	# A word only the rewrite wrote may be one it borrowed, which is right
+	# A word that differs may be one the rewrite borrowed, which is right
 	# where nothing reads it any more; `stack_read` is asked.
-	out += [f"{word}(%rsp)" + ("" if word in a["stack"] else " borrowed")
-	        for word in sorted(set(a["stack"]) | set(b["stack"]))
+	out += [f"{word}(%rsp)" for word in sorted(set(a["stack"]) | set(b["stack"]))
 	        if a["stack"].get(word) != b["stack"].get(word)]
 	if (int(a["flags"], 16) ^ int(b["flags"], 16)) & tested:
 		out.append("flags")
@@ -244,6 +255,15 @@ def next_uses(instructions, at, index):
 			i += 1
 
 
+def takes_nothing(mnemonic, operands):
+	"""Whether the result is the same whatever the register holds that both
+	sources are."""
+	sources = inplace.split_operands(operands)[:-1]
+	return len(sources) == 2 and sources[0] == sources[1] \
+		and mnemonic.startswith(("vpxor", "vxorp", "vpcmpeq", "vpcmpgt",
+		                         "vpsub", "vpandn", "vandnp"))
+
+
 def upper_read(digits, instructions, at, index, zero=None):
 	"""Whether a 256-bit instruction reads `%ymm<digits>` from `index` on
 	before something writes the register. With `zero`, the context, one that
@@ -255,12 +275,11 @@ def upper_read(digits, instructions, at, index, zero=None):
 				and not mnemonic.startswith("vzero"):
 			continue
 		if wide in detour.upper_half_sources(mnemonic, operands) \
-				and not ("xor" in mnemonic
-				         and len(set(inplace.split_operands(operands))) == 1):
+				and not takes_nothing(mnemonic, operands):
 			if zero is None:
 				return True
 			writes, others = detour.upper_writers(
-				zero[0], at[row[0]], wide, *zero[1:])
+				zero[0], at[row[0]], wide, *zero[1:3])
 			if others or not writes:
 				return True
 		if inplace.split_operands(operands)[-1:] in ([wide], [narrow]) \
@@ -295,7 +314,7 @@ def still_read(name, instructions, at, index):
 				and (len(fields) > 2 or any(
 					part in mnemonic for part in
 					("mov", "cvt", "broadcast", "extract", "sqrt")))
-			zeroes = "xor" in mnemonic and len(set(fields)) == 1
+			zeroes = takes_nothing(mnemonic, operands)
 			volatile = int(digits) < 6
 			argument = int(digits) < 4
 			result = digits == "0"
@@ -355,7 +374,7 @@ def matters(what, instructions, at, index, context):
 	if what.startswith("%ymm"):
 		return upper_read(what.split()[0][4:], instructions, at, index,
 		                  context if what.endswith("(zero)") else None)
-	if what.endswith(" borrowed"):
+	if what.endswith("(%rsp)"):
 		return stack_read(int(what.split("(")[0], 16), instructions, at,
 		                  index)
 	return not what.startswith("%") \
@@ -374,21 +393,26 @@ def main():
 	detour.require_qemu(QEMU)
 	work.mkdir(parents=True, exist_ok=True)
 	binary = work / "sweep"
-	subprocess.run(["cc", "-O1", "-mno-avx", "-o", str(binary), str(SOURCE)],
-	               check=True)
+	slots = detour.tls_slot(Path(original).read_bytes())
+	if slots is None:
+		raise SystemExit("block_oracle: the image has no per-thread block")
+	slots = slots[1] + detour.SLOT * detour.TLS_SLOTS
+	subprocess.run(["cc", "-O1", "-mno-avx", f"-DSLOTS_AT={slots:#x}", "-o",
+	                str(binary), str(SOURCE)], check=True)
 	image = work / "rewrite-filled.exe"
 	_index, _low, _high, left = function_oracle.filled(
 		original, rewrite, listing, image)
 	commented, _plain, blocked, sources, *_rest = \
 		detour.analysis_context(original, listing)
-	context = commented, blocked, sources
+	context = commented, blocked, sources, detour.zeroed_uppers(
+		commented, blocked, sources)[2]
 	instructions = [row for row in inplace.parse_listing(listing)]
 	if [row[0] for row in instructions] != [row[0] for row in commented]:
 		raise SystemExit("block_oracle: the two listing parsers disagree")
 	at = {row[0]: i for i, row in enumerate(instructions)}
 	after = Rewrite(original, rewrite, work)
 	chosen, inside, kept = {}, 0, 0
-	for rows in runs(instructions):
+	for rows in runs(instructions, blocked):
 		if not first <= rows[0][0] <= last or not after.changed(rows):
 			continue
 		if any(row[0] in left for row in rows):
@@ -412,10 +436,10 @@ def main():
 		with open(path, "w") as out:
 			for start in starts[k::SHARDS]:
 				pointers, indices = roles(chosen[start])
+				clear, zero = cleared(chosen[start], at[start], context)
 				out.write(f"{start:x} {chosen[start][-1][0]:x} {pointers:x} "
 				          f"{indices:x} {start & 0xffff:x} "
-				          f"{cleared(chosen[start], at[start], context):x} "
-				          f"{TRIALS}\n")
+				          f"{clear:x} {zero:x} {TRIALS}\n")
 		shards.append(path)
 	print(f"== {len(chosen):,} straight runs the rewrite changed, {TRIALS} "
 	      f"trials each, both images under qemu ==")

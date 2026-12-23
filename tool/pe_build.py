@@ -6780,6 +6780,47 @@ vals:	.float	30.0, 47.0, 0, 0, 5.0, 0, 0, 0
 """)
 
 
+# **And with no padding at all in reach**, clang's `ggml_vec_dot_f32` for
+# fewer than 32 elements: the zeroing sits between a `jmp` and a target of
+# its own, itself a target. What is in reach is the end of the window over
+# the loop before it, five bytes of which are its jump and the rest dead.
+#
+# 30 + 47, and 5 more were the upper half not cleared. Finding 412.
+PROGRAMS["tramptail"] = (77, """
+	.text
+	.globl _start
+_start:
+	subq	$104, %rsp
+	leaq	vals(%rip), %rsi
+	movss	(%rsi), %xmm1		/* 30.0 */
+	vmovups	(%rsi), %ymm0
+	vaddps	%ymm0, %ymm0, %ymm4
+	vmovups	%ymm4, 32(%rsp)
+	xorl	%edx, %edx
+	jmp	test
+site:
+	vxorps	%xmm0, %xmm0, %xmm0	/* four bytes, two halves to clear */
+next:
+	vextractf128 $1, %ymm0, %xmm3
+	vaddps	%xmm3, %xmm0, %xmm0
+	vaddss	%xmm1, %xmm0, %xmm0
+	vaddss	4(%rsi), %xmm0, %xmm0	/* 47.0 */
+	cvttss2si %xmm0, %eax
+	jmp	done
+test:
+	incl	%edx
+	jz	next			/* not taken; names `next` a target */
+	jmp	site
+done:
+	addq	$104, %rsp
+	ret
+func_end:
+	.fill	100, 2, 0x0b0f
+	.balign	32, 0xcc
+vals:	.float	30.0, 47.0, 0, 0, 5.0, 0, 0, 0
+""")
+
+
 # **The same shape for a 256-bit load**, Starfield's 0x142a059a7: a
 # four-byte `vmovups (%rcx),%ymm0` after a `je`, whose next instruction
 # begins a chained unwind fragment. `ymm_run` stops at that start and the
