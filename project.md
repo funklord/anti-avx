@@ -14190,6 +14190,31 @@ number that is easy to compute is not thereby the number the claim needs.
 **`make check` was green throughout.** Nothing in the suite exercises a borrowing run with a
 clashing passenger, which is why the fixture had to come from outside it.
 
+### Finding 407 -- a program that asks first refuses, however well it is rewritten
+
+**Every VEX instruction can be lowered and the program still not start**, because it reads
+`cpuid`, finds no AVX2 and says so in a box. Epic's launcher has a message for it by name,
+and forum threads for several current games quote others. Nothing here answered that: the
+rewriter's rule was that a feature test survives byte for byte (Finding 121), which is right
+for a program that dispatches and wrong for one that refuses.
+
+`--claim=avx2` lowers `cpuid` and `xgetbv` as `tool/scalar.py` does any integer instruction.
+A `cpuid` stub looks at the leaf, runs the real one, and ors in AVX, FMA, F16C, MOVBE and
+OSXSAVE for leaf 1, AVX2, BMI1 and BMI2 for leaf 7 and LZCNT for 0x80000001. `xgetbv` faults
+on a Westmere, so its answer is written out: XCR0 of 7, which denies AVX-512 its state, so
+code behind that test stays shut. `isa_guard` turns round under it: every test must have
+been moved, since an `xgetbv` left behind a claimed OSXSAVE would fault.
+
+**Not the default.** A program that dispatches would be sent into AVX2 kernels run through
+stubs instead of the SSE ones written for the CPU it has. Two things are left:
+`IsProcessorFeaturePresent`, an import rather than an instruction, which Starfield, lc0 and
+llama.cpp's MSVC DLLs call only for `__fastfail` (0x17); and a test in another module, which has to be rewritten itself,
+as a launcher with no VEX of its own can be.
+
+`verify` first refused the fixture for registers `cpuid` writes and does not name, the shape
+of Finding 391 in the one check that had not met it. `make check-claim`: a program that asks
+in three ways exits 3 rewritten and 77 claimed, and `verify` refuses either image for the other.
+
 ### Finding 406 -- a constant at a fixed address is not always an aligned one
 
 `rav1e.dll` (0.8.1, the MSVC AVX2 build: Rust, with hand-written assembly) was refused for

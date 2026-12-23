@@ -46,6 +46,9 @@ Two details are easy to get wrong and both are fatal.
   --fma=exact   round a single-precision FMA once, as the hardware does,
                 through a helper call per element; the default,
                 --fma=fast, is a multiply and an add, which round twice
+  --claim=avx2  answer `cpuid` and `xgetbv` for a CPU with AVX2, for a
+                program that tests for it and refuses to start; code it
+                kept behind that test then runs, rewritten
   --tls-synth=off
                 give an image with no TLS directory none; by default the
                 rewrite adds one, so its stubs have a per-thread block
@@ -2263,6 +2266,8 @@ LOWER_TZCNT = False
 
 def is_scalar(encoding, mnemonic):
 	"""True for an integer instruction this rewrite has to lower."""
+	if scalar.CLAIM and mnemonic in ("cpuid", "xgetbv"):
+		return scalar.decode(encoding) is not None
 	return mnemonic in scalar.MNEMONICS \
 		and (mnemonic != "tzcnt" or LOWER_TZCNT) \
 		and scalar.decode(encoding) is not None
@@ -13678,8 +13683,10 @@ def report_left(addresses, instructions):
 		      f"nothing in the image refers to, first 0x{dead[0]:x}")
 	if live:
 		shown = ", ".join(f"0x{one:x}" for one in live[:6])
+		tests = ("" if scalar.CLAIM
+		         else " unless the program tests for it first")
 		print(f"verify: LEFT -- {len(live):,} VEX instruction(s) that fault "
-		      f"on a CPU without AVX unless the program tests for it first: "
+		      f"on a CPU without AVX{tests}: "
 		      f"{shown}{', ...' if len(live) > 6 else ''}")
 
 
@@ -14206,8 +14213,10 @@ def collect(binary, listing, context=None):
 	                for row in instructions)
 	global LOWER_TZCNT
 	told = scalar.MNEMONICS - {"tzcnt"}
-	LOWER_TZCNT = any(row[2] in told and scalar.decode(row[1]) is not None
-	                  for row in instructions)
+	# A claim of AVX2 is one of BMI1 too, so code behind that test runs.
+	LOWER_TZCNT = scalar.CLAIM or any(
+		row[2] in told and scalar.decode(row[1]) is not None
+		for row in instructions)
 	FLAGS_DEAD.clear()
 	integers = [index for index, row in enumerate(instructions)
 	            if is_scalar(row[1], row[2])]
@@ -19133,6 +19142,16 @@ def main(argv):
 			del argv[i]
 			break
 	for i, item in enumerate(argv):
+		if item.startswith("--claim="):
+			want = item.split("=", 1)[1]
+			if want not in ("off", "avx2"):
+				print(f"detour.py: --claim wants off or avx2, "
+				      f"not {want!r}", file=sys.stderr)
+				return 2
+			scalar.CLAIM = want == "avx2"
+			del argv[i]
+			break
+	for i, item in enumerate(argv):
 		if item.startswith("--escape="):
 			ESCAPE_RULE = item.split("=", 1)[1]
 			if ESCAPE_RULE not in (ESCAPE_REFUSE, ESCAPE_ALLOW):
@@ -22347,6 +22366,10 @@ def stub_gpr_problems(text, placed, home, base, size,
 			if mnemonic == "mulx":		# the one with two destinations
 				theirs.add(GPR_ALIASES.get(
 					inplace.split_operands(operands)[-2][1:]))
+			if mnemonic == "cpuid":		# and these name none
+				theirs |= {0, 1, 2, 3}
+			elif mnemonic == "xgetbv":
+				theirs |= {0, 2}
 		dead = set(window_gpr_free(home, site, window))
 		loose = written - preserved - dead - theirs
 		if loose:

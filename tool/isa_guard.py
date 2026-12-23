@@ -38,6 +38,9 @@ the image:
     dispatcher -- so the run proves it can fail before it is allowed to
     pass.
 
+**`--claim=avx2` turns the first rule round**: every test must then have
+been moved to a stub that answers for AVX2, and none may be left.
+
 Usage:
 
     isa_guard.py <original> <patched> <listing>
@@ -277,6 +280,13 @@ def differing(original, patched, raddr, vaddr, instructions):
 	return moved, illegal, stray
 
 
+def unclaimed(image, sites, shift):
+	"""[(address, name)] of the feature tests still where they were."""
+	bytes_of = {name: encoding for encoding, name in FEATURE_OPCODES.items()}
+	return [(address, name) for address, name, _span in sites
+	        if image.startswith(bytes_of[name], address + shift)]
+
+
 def check(original_path, patched_path, listing):
 	"""Returns the number of problems; prints what it inspected either way."""
 	original = open(original_path, "rb").read()
@@ -346,7 +356,24 @@ def check(original_path, patched_path, listing):
 	      f"functions, {inspected:,} instructions compared")
 
 	moved_total, illegal_total, stray_total = 0, 0, 0
-	for (low, high), rows in sorted(spans.items()):
+	if scalar.CLAIM:
+		# **The rule turns round.** Every test has to have been moved: one
+		# left as it was contradicts the rest, and an `xgetbv` left behind
+		# a claimed OSXSAVE faults. What a window took along with a site is
+		# not VEX, so the comparison below would refuse all of it.
+		kept = unclaimed(patched, sites, raddr - vaddr)
+		# **Its control is the original**, where none has been moved.
+		if len(unclaimed(original, sites, raddr - vaddr)) != len(sites):
+			print("isa_guard: FAILED -- the original's own tests are not "
+			      "all found where the listing has them", file=sys.stderr)
+			problems += 1
+		for address, name in kept:
+			print(f"isa_guard: FAILED -- --claim=avx2 and {name} at "
+			      f"0x{address:x} still answers for the CPU", file=sys.stderr)
+		problems += len(kept)
+		print(f"isa_guard: {len(sites) - len(kept)} cpuid/xgetbv sites "
+		      f"answer for AVX2")
+	for (low, high), rows in ([] if scalar.CLAIM else sorted(spans.items())):
 		moved, illegal, stray = differing(original, patched, raddr, vaddr,
 		                                  rows)
 		moved_total += len(moved)
@@ -365,7 +392,7 @@ def check(original_path, patched_path, listing):
 			print(f"    now {patched[at:at + len(encoding)].hex(' ')}",
 			      file=sys.stderr)
 	problems += illegal_total + stray_total
-	if not illegal_total and not stray_total:
+	if not illegal_total and not stray_total and not scalar.CLAIM:
 		print(f"isa_guard: {moved_total} instruction(s) differ inside those "
 		      f"functions, every one VEX-encoded")
 
@@ -405,6 +432,8 @@ def check(original_path, patched_path, listing):
 	# **The control.** Corrupt one byte of one dispatcher in a copy of the
 	# patched image and require the comparison to reject it. A green result
 	# above means nothing until this has been red.
+	if scalar.CLAIM:
+		return problems
 	site = CONTROL_SITE if known else min(address for address, _n, _s in sites)
 	span = next((key for key in spans if key[0] <= site < key[1]), None)
 	if span is None:

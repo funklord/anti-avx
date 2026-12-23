@@ -21,6 +21,11 @@ destination is also the other source there is nowhere to put it, and it is
 read with one or more registers pushed: a fault there unwinds from the
 wrong frame, the caveat README already states for a borrowed stack slot.
 
+**And what a program asks the CPU, where `CLAIM` says so.** `cpuid` and
+`xgetbv` are lowered to answer for AVX2 and what comes with it, so that a
+program which tests for it and refuses to start goes on, into code the
+rewrite has lowered. AVX-512 is never claimed.
+
 Nothing here names `rsp` as an operand register; a site that does is
 refused, and no compiler writes one.
 """
@@ -44,6 +49,20 @@ WRITES_FLAGS = frozenset(("andn", "bzhi", "bextr", "blsr", "blsmsk", "blsi",
                           "lzcnt", "tzcnt"))
 MNEMONICS = frozenset(VEX_FORMS.values()) | frozenset(GROUP_17.values()) \
 	| frozenset(("lzcnt", "tzcnt", "movbe"))
+
+
+# Set by `--claim=avx2`. **Not in `MNEMONICS`**, which is what a baseline
+# licenses: whether an image holds one of those decides `tzcnt`.
+CLAIM = False
+CLAIMED = {b"\x0f\xa2": "cpuid", b"\x0f\x01\xd0": "xgetbv"}
+# What is or'ed into which answer. Leaf 1, ecx: FMA, MOVBE, XSAVE, OSXSAVE,
+# AVX, F16C. Leaf 7 subleaf 0, ebx: BMI1, AVX2, BMI2. Leaf 0x80000001, ecx:
+# LZCNT. SSE4.2 and POPCNT are the older CPU's own to state.
+LEAF_1_ECX = 1 << 12 | 1 << 22 | 1 << 26 | 1 << 27 | 1 << 28 | 1 << 29
+LEAF_7_EBX = 1 << 3 | 1 << 5 | 1 << 8
+EXTENDED_LEAF, EXTENDED_ECX = 0x80000001, 1 << 5
+# XCR0 with the x87, SSE and AVX states on, and AVX-512's three off.
+CLAIMED_XCR0 = 7
 
 
 class Memory:
@@ -107,6 +126,8 @@ def decode(code, address=0):
 
 
 def decode_whole(code, address):
+	if CLAIM and code in CLAIMED:
+		return Site(CLAIMED[code], 32, None, None, None)
 	if code[0] == 0xC4:
 		byte1, byte2, opcode = code[1], code[2], code[3]
 		if byte2 & 4:			# VEX.L: none of these has it
@@ -270,6 +291,7 @@ class Code:
 
 JC, JAE, JZ, JNZ, JMP = 0x72, 0x73, 0x74, 0x75, 0xEB
 STC = b"\xf9"
+CPUID = b"\x0f\xa2"
 
 
 def spare(*taken):
@@ -595,6 +617,44 @@ def lower_movbe(code, site, live):
 	code.pop(value)
 
 
+def lower_cpuid(code, site, live):
+	"""`cpuid`, and the bits an AVX2 baseline wants or'ed into its answer.
+
+	Which leaf is asked is only known when it runs, and `cpuid` overwrites
+	it, so each leaf that matters has a `cpuid` of its own. Only the flags
+	are written besides, which `cpuid` leaves alone.
+	"""
+	code.push_flags(live)
+	code.constant(7, 1, RAX, 32)
+	first = code.branch(JZ)
+	code.constant(7, 7, RAX, 32)
+	seventh = code.branch(JZ)
+	code.out += b"\x3d" + struct.pack("<I", EXTENDED_LEAF)
+	extended = code.branch(JZ)
+	plain = len(code.out)
+	code.out += CPUID
+	done = [code.branch(JMP)]
+	code.land(first)
+	code.out += CPUID + b"\x81\xc9" + struct.pack("<I", LEAF_1_ECX)
+	done.append(code.branch(JMP))
+	code.land(seventh)
+	code.alu(0x85, RCX, RCX, 32)
+	code.back(JNZ, plain)		# another subleaf, which says nothing of AVX2
+	code.out += CPUID + b"\x81\xcb" + struct.pack("<I", LEAF_7_EBX)
+	done.append(code.branch(JMP))
+	code.land(extended)
+	code.out += CPUID
+	code.constant(1, EXTENDED_ECX, RCX, 32)
+	code.land(*done)
+	code.pop_flags(live)
+
+
+def lower_xgetbv(code, site, live):
+	"""The answer alone: an older CPU faults on the instruction."""
+	code.load_constant(CLAIMED_XCR0, RAX)
+	code.load_constant(0, RDX)
+
+
 LOWERINGS = {
 	"shlx": lower_shift, "shrx": lower_shift, "sarx": lower_shift,
 	"rorx": lower_rorx, "mulx": lower_mulx, "andn": lower_andn,
@@ -602,6 +662,7 @@ LOWERINGS = {
 	"blsi": lower_lowest_bit, "bzhi": lower_bzhi, "bextr": lower_bextr,
 	"pext": lower_bits, "pdep": lower_bits, "lzcnt": lower_count,
 	"tzcnt": lower_count, "movbe": lower_movbe,
+	"cpuid": lower_cpuid, "xgetbv": lower_xgetbv,
 }
 
 

@@ -19,6 +19,7 @@ call :code unwind "sse-unwind.exe" 42
 call :code unwindstub "sse-unwindstub.exe" 42
 call :code unwindspill "sse-unwindspill.exe" 99
 call :code unwindsave "sse-unwindsave.exe" 77
+call :code claim "claims-sse.exe" 77
 >> result.txt echo %count% run, %bad% not as expected
 type result.txt
 if %bad% neq 0 exit /b 1

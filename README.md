@@ -237,6 +237,19 @@ twice; it matters where results must be reproducible to the last bit, such
 as deterministic physics or a lockstep replay.
 
 ```sh
+./anti-avx --claim=avx2 Game.exe Game-sse.exe
+```
+
+is for a program, or a launcher, that looks at the processor first and
+says it needs AVX or AVX2. Rewriting alone leaves that test as it is, so
+the program still refuses. With the option every `cpuid` and `xgetbv` in
+the file answers for AVX2, and whatever was kept behind the test runs,
+rewritten like the rest. It is not the default because a program that
+chooses between SSE and AVX2 code by itself is better left to choose SSE.
+A program that asks Windows instead (`IsProcessorFeaturePresent`) is not
+answered.
+
+```sh
 ./anti-avx GAME_DIRECTORY OUTPUT_DIRECTORY
 ```
 
@@ -303,6 +316,7 @@ make check-unwind whether an exception can be dispatched from inside a stub
 make check-mingw  gcc and clang -mavx2 builds, a DLL among them, rewritten,
                   against their SSE builds under wine, and single FMA
                   rewritten both ways against fmaf and a multiply and add
+make check-claim  a program that refuses to start without AVX2
 make check-fma    --fma=exact against the original FMA, run under qemu
 make hooks        install the commit-msg hook into .git/hooks
 make help         every target

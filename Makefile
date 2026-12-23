@@ -81,7 +81,7 @@ DEPS       = $(OBJS:.o=.d) $(TEST_OBJS:.o=.d)
         check-f16c \
         check-f16c-exhaustive check-f16c-oracle check-fmaddsub check-permil \
         check-isa check-mingw windows-kit check-integers check-scalar \
-        check-forms check-reach \
+        check-forms check-reach check-claim \
         scan report \
         coverage disassemble patch patch-plan patch-verify detour bench outside \
         placement check-aliasing check-lowering scratch-check check-pe \
@@ -1199,22 +1199,21 @@ $(BUILD_DIR)/sse-%.exe: $(BUILD_DIR)/pe-%.exe $(BUILD_DIR)/pe-%.asm \
 # Termination: one bounded invocation per fixture, plus two, each under a
 # timeout, over a fixed list. Output goes to a file per fixture and is read
 # from there -- never piped, so a failure keeps everything it printed.
-check-verify: $(PE_FIXED) $(PE_SOURCES) $(PE_LISTINGS)
-	@set -e; \
-	ran=0; \
-	for name in $(PE_NAMES); do \
-		if timeout 300 $(PYTHON) tool/detour.py verify \
-			$(BUILD_DIR)/pe-$$name.exe $(BUILD_DIR)/sse-$$name.exe \
-			$(BUILD_DIR)/pe-$$name.asm \
-			> $(BUILD_DIR)/verify-$$name.log 2>&1; then \
-			ran=`expr $$ran + 1`; \
-		else \
-			echo "check-verify: FAILED on $$name"; \
-			cat $(BUILD_DIR)/verify-$$name.log; \
-			exit 1; \
-		fi; \
-	done; \
-	echo "check-verify: the verifier passed on $$ran rewritten fixtures"
+# One target a fixture, so that `make -j` runs them side by side.
+VERIFY_FIXTURES = $(PE_NAMES:%=verify-fixture-%)
+.PHONY: $(VERIFY_FIXTURES)
+
+$(VERIFY_FIXTURES): verify-fixture-%: $(BUILD_DIR)/pe-%.exe \
+                                      $(BUILD_DIR)/sse-%.exe \
+                                      $(BUILD_DIR)/pe-%.asm
+	@timeout 300 $(PYTHON) tool/detour.py verify $(BUILD_DIR)/pe-$*.exe \
+		$(BUILD_DIR)/sse-$*.exe $(BUILD_DIR)/pe-$*.asm \
+		> $(BUILD_DIR)/verify-$*.log 2>&1 || \
+		{ echo "check-verify: FAILED on $*"; \
+		  cat $(BUILD_DIR)/verify-$*.log; exit 1; }
+
+check-verify: $(VERIFY_FIXTURES) $(PE_FIXED) $(PE_SOURCES) $(PE_LISTINGS)
+	@echo "check-verify: the verifier passed on $(words $(VERIFY_FIXTURES)) rewritten fixtures"
 	@set -e; \
 	for kind in stubvex section; do \
 		$(PYTHON) tool/detour.py sabotage $(BUILD_DIR)/sse-ymm.exe \
@@ -2054,6 +2053,59 @@ check-reach: $(BUILD_DIR)/mingw-avx2.exe $(BUILD_DIR)/mingw-rewritten.exe \
 	fi
 	@echo "check-reach: AVX code in another section is warned of"
 
+# **A program that refuses to start without AVX2**: rewritten it still
+# refuses, and rewritten with `--claim=avx2` it goes on and is right. The
+# two images are then swapped, and `verify` has to refuse each.
+CLAIM_OUT = $(BUILD_DIR)/claims.exe $(BUILD_DIR)/claims-kept.exe \
+            $(BUILD_DIR)/claims-sse.exe $(BUILD_DIR)/claims.asm \
+            $(BUILD_DIR)/claims.log $(BUILD_DIR)/bad-claims.log
+
+$(BUILD_DIR)/claims.exe: fixture/mingw/claims.c | $(BUILD_DIR)
+	$(MINGW_CC) -O2 -mxsave -static -s -o $@ $<
+
+$(BUILD_DIR)/claims-kept.exe: $(BUILD_DIR)/claims.exe anti-avx \
+                              tool/detour.py tool/scalar.py tool/isa_guard.py
+	./anti-avx $< $@
+
+$(BUILD_DIR)/claims-sse.exe: $(BUILD_DIR)/claims.exe anti-avx \
+                             tool/detour.py tool/scalar.py tool/isa_guard.py
+	./anti-avx --claim=avx2 $< $@
+
+$(BUILD_DIR)/claims.asm: $(BUILD_DIR)/claims.exe tool/resync.py
+	objdump -d -j .text $< | $(PYTHON) tool/resync.py $< > $@
+
+check-claim: $(BUILD_DIR)/claims-kept.exe $(BUILD_DIR)/claims-sse.exe \
+             $(BUILD_DIR)/claims.asm
+	@command -v wine >/dev/null 2>&1 || \
+		{ echo "check-claim: wine is not installed"; exit 1; }
+	@mkdir -p $(PE_PREFIX)
+	$(WINE_CANARY)
+	@set -e; \
+	trap '$(WINE_STOP)' EXIT; \
+	$(WINE_ENV) timeout 120 wine $(BUILD_DIR)/claims-kept.exe \
+		> $(BUILD_DIR)/claims.log 2>&1 && got=0 || got=$$?; \
+	test $$got = 3 || \
+		{ echo "check-claim: unclaimed it exited $$got, want 3"; exit 1; }; \
+	$(WINE_ENV) timeout 120 wine $(BUILD_DIR)/claims-sse.exe \
+		> $(BUILD_DIR)/claims.log 2>&1 && got=0 || got=$$?; \
+	test $$got = 77 || \
+		{ echo "check-claim: claimed it exited $$got, want 77"; \
+		  cat $(BUILD_DIR)/claims.log; exit 1; }
+	@set -e; \
+	for pair in "off claims-sse" "avx2 claims-kept"; do \
+		set -- $$pair; \
+		if timeout 300 $(PYTHON) tool/detour.py --claim=$$1 verify \
+			$(BUILD_DIR)/claims.exe $(BUILD_DIR)/$$2.exe \
+			$(BUILD_DIR)/claims.asm > $(BUILD_DIR)/bad-claims.log 2>&1; \
+		then \
+			echo "check-claim: verify --claim=$$1 PASSED $$2"; exit 1; \
+		fi; \
+		grep -q "isa_guard: FAILED" $(BUILD_DIR)/bad-claims.log || \
+			{ echo "check-claim: $$2 was refused, but not by the"; \
+			  echo "             feature-test check"; exit 1; }; \
+	done
+	@echo "check-claim: a program that wants AVX2 starts, and only when asked"
+
 # **The same programs, to be run on real Windows.** Every gate here runs a
 # rewritten program under wine, whose loader and unwinder are wine's, and
 # Windows' did not do what wine's had (Finding 397). Copy the folder this
@@ -2062,7 +2114,8 @@ WINDOWS_KIT = mingw-sse.exe mingw-rewritten.exe mingw-clang-sse.exe \
               integers-sse.exe integers-gcc-sse.exe integers-clang-sse.exe \
               mingw-host.exe mingw-sse.dll mingw-rewritten.dll fmahost.exe \
               fmadll-notls-sse.dll fmadll-empty-sse.dll sse-unwind.exe \
-              sse-unwindstub.exe sse-unwindsave.exe sse-unwindspill.exe
+              sse-unwindstub.exe sse-unwindsave.exe sse-unwindspill.exe \
+              claims-sse.exe
 
 $(BUILD_DIR)/sse-unwindspill.exe: $(BUILD_DIR)/pe-unwindspill.exe \
                                   $(BUILD_DIR)/pe-unwindspill.asm \
@@ -2383,7 +2436,7 @@ clean:
 	      $(addprefix $(BUILD_DIR)/windows-kit/,$(WINDOWS_KIT) run.cmd) \
 	      $(BUILD_DIR)/elsewhere.exe $(BUILD_DIR)/elsewhere-sse.exe \
 	      $(BUILD_DIR)/elsewhere.log \
-	      $(FORMS_OUT) $(BUILD_DIR)/folder.log \
+	      $(FORMS_OUT) $(CLAIM_OUT) $(BUILD_DIR)/folder.log \
 	      $(BUILD_DIR)/folder-in/game.exe $(BUILD_DIR)/folder-in/plain.exe \
 	      $(BUILD_DIR)/folder-in/bin/lib.dll $(BUILD_DIR)/folder-out/game.exe \
 	      $(BUILD_DIR)/folder-out/bin/lib.dll \
@@ -2437,6 +2490,7 @@ help:
 	@echo '  check-integers'
 	@echo '              a Haswell build of real C++, rewritten and run'
 	@echo '  check-reach whether an image needs the rewrite, on a known pair'
+	@echo '  check-claim a program that refuses to start without AVX2'
 	@echo '  scan        reproduce project.md from $$(TARGET) into $$(BUILD_DIR)'
 	@echo '  coverage    which VEX sites have a lowering rule, and the gaps'
 	@echo '  disassemble ddisasm over $$(TARGET), under prlimit bounds'
