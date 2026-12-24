@@ -14205,8 +14205,10 @@ of `outside.py` hold a head whose tail is not code to refusal.
 
 MSVC writes a null in a table of RVAs for a case the source says cannot happen. The table
 ended there for the tool: what stood behind it was not kept clear, and a table of one case
-and a null was none. Starfield has 59 with one, all at the end, and one of the second kind,
-`0x143142c6d`, which had `verify` say UNREAD; no window was near its case. A null counts as an
+and a null was none. Starfield gains 13 targets by this, nine of them
+cases of three tables with a null inside, and one a table of the second kind, `0x143142c6d`,
+which had `verify` say UNREAD. Nothing is changed near any of the 13 in the images built
+before, so those ran by luck and not by proof. A null counts as an
 entry now, where 0 names no instruction: in assembly the offsets may be from the first case,
 whose own is 0, as one of Stockfish's is. Fixtures `switchhole` and `switchholenear`, by the
 two readers there are: both die with the old tool.
