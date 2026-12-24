@@ -14190,6 +14190,34 @@ number that is easy to compute is not thereby the number the claim needs.
 **`make check` was green throughout.** Nothing in the suite exercises a borrowing run with a
 clashing passenger, which is why the fixture had to come from outside it.
 
+### Finding 427 -- where the frame is, to an `__except` in the same function
+
+**A fault inside a stub that had moved the stack killed a program that would have caught it.**
+A function without a frame register is taken to have its frame at `%rsp` as it stood, so its
+filter was told one 16 or 232 bytes too low, read the wrong locals and declined; `__finally`
+read wrong ones too, and an `__except` that did run went on with the stack still down. Known
+since Finding 49 and left, since MSVC never moves the stack in a fragment and nothing could
+be said about it in a record.
+
+**Finding 423 made it sayable**: a stub inside a `__try` has a scope table of its own. Where
+its record has borrowed, that names shims (`scope_shims`) for the filter, the `__finally` and
+the landing, which add what was borrowed and go on to the program's. Each target gets one for
+each amount a stub can borrow, wanted or not, some 13 bytes apiece and 726 for a filter that
+also keeps the slots: so `verify` builds them from the original alone and compares every byte,
+and `handler_check` asks that each scope names the shim for what its record allocates.
+
+**A stub's record also names its function's frame register now.** It said there was none, and
+a chained record has to say the same as its primary: Windows reads the first record it finds,
+and would take the frame of a function with `alloca` to be at `%rsp`. wine reads on to the
+primary, so the fixture `unwindframe` answered 42 before too, and nothing here has shown the
+difference; Starfield has 133 such functions, 4 with a handler.
+
+Fixture `borrowed.c` under `check-thrown`, in assembler, as clang drops a `__try` that holds
+no call. **Left: C++ built with `/EHa`**, whose `catch (...)` takes faults. `FuncInfo` has no
+field a shim could stand in, and under `__CxxFrameHandler3` a stub without a call has no state
+of its own either. None of the 100,000 functions with a `FuncInfo` in Starfield and 50 other
+images is built so, by the flag each of them carries, and the README says so.
+
 ### Finding 426 -- the last resort could not load one element
 
 **ggml-cpu-haswell.dll kept one instruction that would fault**, `0x18010e740`: a `vmovss` of

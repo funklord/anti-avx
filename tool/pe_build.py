@@ -3131,6 +3131,30 @@ _start:
 
 
 
+# **The same in a function that keeps its frame in a register**, having moved
+# %rsp by an amount only the run knows, as `alloca` does. The record says
+# `framed` and %rbp, and what a handler is told is the frame then has to be
+# %rbp and not %rsp, in a stub too. Finding 427.
+PROGRAMS["unwindframe"] = (42, """
+	.text
+	.globl _start
+_start:
+	subq	$40, %rsp
+	movq	%rsp, %rbp
+framed:
+	movq	%rsp, frame(%rip)
+	vzeroupper
+	vmovss	ten(%rip), %xmm1
+	xorl	%eax, %eax
+	subq	$64, %rsp
+	vaddss	(%rax), %xmm1, %xmm0	/* faults INSIDE the stub */
+	nop
+	movl	$7, %eax
+	addq	$104, %rsp
+	ret
+""" + _UNWIND_TAIL)
+
+
 # 15. A fault inside a stub that has MOVED RSP, which is the case the unwind
 # data has to describe rather than merely be present for.
 #
@@ -8792,10 +8816,15 @@ def build(path, text, code_size, handler=None, frame=0, readonly=False,
 			                    where // 16) + codes
 			count += 2
 		prologue = saves_end
+	# `UWOP_SET_FPREG`, where the program says from where on %rbp has it.
+	register = 0
+	if symbols and "framed" in symbols:
+		prologue, register, count = symbols["framed"], 5, 1
+		codes = struct.pack("<BB", prologue, 3) + b"\0\0"
 	if handler is None:
-		xdata = struct.pack("<BBBB", 1, prologue, count, 0) + codes
+		xdata = struct.pack("<BBBB", 1, prologue, count, register) + codes
 	else:
-		xdata = struct.pack("<BBBB", 1 | (1 << 3), prologue, count, 0) \
+		xdata = struct.pack("<BBBB", 1 | (1 << 3), prologue, count, register) \
 			+ codes + struct.pack("<I", SECTION_ALIGNMENT + handler)
 	# **A `chain` label splits the function's `.pdata` in two**, a primary
 	# record up to the label and an `UNW_FLAG_CHAININFO` one from it to

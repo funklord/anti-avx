@@ -1983,8 +1983,9 @@ check-random: anti-avx
 # has not, what `fixture/mingw/tried.want` says. And with the stubs' tables
 # left out `verify` has to refuse it, or the check has shown nothing.
 # Finding 423. `resume` goes on where it faulted, with a filter that uses the
-# upper halves in between: Finding 425.
-THROWN = gcc clang microsoft try resume
+# upper halves in between: Finding 425. `borrow` faults in a stub that has
+# moved the stack, below its own function's `__except`: Finding 427.
+THROWN = gcc clang microsoft try resume borrow
 THROWN_FLAGS = -O2 -mavx2 -static
 
 $(BUILD_DIR)/thrown-gcc.exe: fixture/mingw/thrown.cpp | $(BUILD_DIR)
@@ -2006,6 +2007,10 @@ $(BUILD_DIR)/thrown-resume.exe: fixture/mingw/resumed.c | $(BUILD_DIR)
 	clang --target=x86_64-w64-mingw32 -fms-extensions -O3 -mavx2 -static \
 		-w -s -o $@ $<
 
+$(BUILD_DIR)/thrown-borrow.exe: fixture/mingw/borrowed.c | $(BUILD_DIR)
+	clang --target=x86_64-w64-mingw32 -fms-extensions -O3 -mavx2 -static \
+		-w -s -o $@ $<
+
 $(BUILD_DIR)/thrown-native: fixture/mingw/thrown.cpp | $(BUILD_DIR)
 	g++ $(THROWN_FLAGS) -o $@ $<
 
@@ -2022,7 +2027,9 @@ check-thrown: anti-avx $(BUILD_DIR)/thrown-native \
 		said='handled otherwise'; \
 		[ $$one != try ] || want=fixture/mingw/tried.want; \
 		[ $$one != resume ] || { want=fixture/mingw/resumed.want; \
-			said='wrapper is not as built'; }; \
+			said='shims of the scopes are not as built'; }; \
+		[ $$one != borrow ] || { want=fixture/mingw/borrowed.want; \
+			said='shims of the scopes are not as built'; }; \
 		./anti-avx $$at-$$one.exe $$at-$$one-sse.exe > $$at.log 2>&1 || \
 			{ cat $$at.log; exit 1; }; \
 		$(WINE_ENV) timeout 120 wine $$at-$$one-sse.exe 2>/dev/null \
@@ -2042,7 +2049,8 @@ detour.main(sys.argv[1:])" apply $$at-$$one.exe $$at.asm $$at-off.exe \
 	done; \
 	echo "check-thrown: gcc's, clang's and Microsoft's C++ exceptions and"; \
 	echo "              __try pass through stubs, a filter resumes what"; \
-	echo "              faulted as it was, and verify asks for both"
+	echo "              faulted as it was, a stub that moved the stack says"; \
+	echo "              where the frame is, and verify asks for all of it"
 
 # **A DLL with no C runtime, whose rewrite stands a per-thread block up**,
 # built twice: with no TLS directory, so the rewrite adds one, and with an
@@ -2480,6 +2488,7 @@ check-mingw: $(BUILD_DIR)/mingw-rewritten.exe $(BUILD_DIR)/mingw-sse.exe \
 # Termination: one wine invocation per program, each under a timeout.
 # Needs wine, and stays out of `check` for that reason. Finding 242.
 check-unwind: $(BUILD_DIR)/sse-unwind.exe $(BUILD_DIR)/sse-unwindstub.exe \
+              $(BUILD_DIR)/sse-unwindframe.exe \
               $(BUILD_DIR)/pe-unwindspill.exe $(BUILD_DIR)/pe-unwindspill.asm
 	@command -v wine >/dev/null 2>&1 || \
 		{ echo "check-unwind: wine is not installed"; exit 1; }
@@ -2488,7 +2497,7 @@ check-unwind: $(BUILD_DIR)/sse-unwind.exe $(BUILD_DIR)/sse-unwindstub.exe \
 	@$(WINE_ENV) timeout 300 wine wineboot -i >/dev/null 2>&1 || true
 	@set -e; \
 	trap '$(WINE_STOP)' EXIT; \
-	for name in unwind unwindstub; do \
+	for name in unwind unwindstub unwindframe; do \
 		want=`$(PYTHON) tool/pe_build.py names | \
 		      awk -v n=$$name '$$1 == n { print $$2 }'`; \
 		$(WINE_ENV) timeout 120 wine $(BUILD_DIR)/sse-$$name.exe \
@@ -2510,7 +2519,8 @@ check-unwind: $(BUILD_DIR)/sse-unwind.exe $(BUILD_DIR)/sse-unwindstub.exe \
 		echo "check-unwind: unwindspill changed behaviour"; exit 1; \
 	fi; \
 	echo "check-unwind: a handler is reached from inside a stub, and a stub"; \
-	echo "              that moved rsp still hands it the wrong frame"
+	echo "              that moved rsp still hands it the wrong frame, which only"; \
+	echo "              __C_specific_handler is told better, in check-thrown"
 
 # Prove every register the liveness scan claims as scratch is really dead,
 # by enumerating paths rather than intersecting sets. Needs the listing, so

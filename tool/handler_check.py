@@ -102,26 +102,41 @@ def state(image, at, back):
 	return found, fields, data[info + 28:info + 40]
 
 
-def scopes(image, at, address, wrapped=()):
-	"""The `__try` blocks `__C_specific_handler` finds around `address`, a
-	wrapped filter being the one it calls."""
+def borrows(image, record):
+	"""How far down the record has the stack by itself, and byte 3 of its
+	block: the register it says the frame is in."""
+	at = pe_image.offset(image.data, record[2])
+	size, k = 0, 0
+	while k < image.data[at + 2]:
+		_offset, operation, more = struct.unpack_from(
+			"<BBH", image.data, at + 4 + 2 * k)
+		if operation & 15 == 2:
+			size += (operation >> 4) * 8 + 8
+		elif operation == 1:
+			size += more * 8
+		k += 2 if operation & 15 in (1, 4, 8) else 1
+	return size, image.data[at + 3]
+
+
+def scopes(image, at, address):
+	"""The `__try` blocks `__C_specific_handler` finds around `address`."""
 	count = struct.unpack_from("<I", image.data, at)[0]
 	held = [struct.unpack_from("<IIII", image.data, at + 4 + 16 * i)
 	        for i in range(count)]
-	return [(wrapped[one[2]] if one[2] in wrapped else one[2], one[3])
-	        for one in held if one[0] <= address < one[1]]
+	return [one for one in held if one[0] <= address < one[1]]
 
 
 def handler_problems(original, patched, placed, stub_calls, calls,
-                     wrapped=()):
+                     named=lambda row, *_how: row[2:]):
 	"""`([(site, stub, what)], Counter)` over the placed windows.
 
 	`stub_calls` are the return addresses of the calls in the stub section
 	and `calls` those of the program's, both sorted. A call in a stub has to
 	be treated as one of the window's is, or, where the window has none, as
 	one of the function's: a stub may take calls along from elsewhere.
-	`wrapped` is {a filter's wrapper: the filter}, which `detour` compares
-	byte for byte.
+	`named(scope, borrowed, in a register)` is what a scope has to name where
+	the stack is `borrowed` further down: `detour` has shims for that, which
+	it compares byte for byte.
 	"""
 	was, now = Unwinder(original), Unwinder(patched)
 	base = was.base
@@ -140,8 +155,13 @@ def handler_problems(original, patched, placed, stub_calls, calls,
 			wanted, rva = scopes(was, at, site - base), stub_at - base
 			while rva < stub_at - base + length:
 				piece = now.record(rva)
-				found = scopes(now, now.handler(piece)[1], rva, wrapped)
-				if found != wanted:
+				found = [one[2:] for one in scopes(
+					now, now.handler(piece)[1], rva)]
+				size, register = borrows(now, piece)
+				if register != borrows(was, record)[1]:
+					problems.append((site, stub_at, "another frame register"))
+				if found != [tuple(named(one, size, register & 15))
+				             for one in wanted]:
 					problems.append((site, stub_at, "another __try"))
 				told["in a function with a __try"] += 1
 				rva = piece[1]

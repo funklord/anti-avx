@@ -1999,6 +1999,8 @@ HANDLER_RULE = True
 FILTER_RULE = True
 # The `sub` that a wrapper opens with.
 FILTER_PROLOGUE = 7
+# What a stub may have borrowed of the stack: `STACK_OPEN`, or a whole frame.
+BORROWS = (16, whole.FRAME)
 # {stub address: (window start, [(return in the stub, original return)])}
 # for every stub `build_stub` last built there, and the list the build in
 # progress appends its moved calls to. Finding 380.
@@ -16734,7 +16736,7 @@ def filter_frame():
 	return 32 + SLOT * tls_block_slots() + 16 + 8
 
 
-def filter_wrapper(at, target, tls, teb):
+def filter_wrapper(at, target, tls, teb, borrowed=0):
 	"""The function at `at` that calls the filter at `target` and leaves the
 	thread's slots as they were.
 
@@ -16744,7 +16746,8 @@ def filter_wrapper(at, target, tls, teb):
 	program that commits memory as it is touched went on with the filter's
 	numbers. So the slots, and the scratch a stub may have been in the
 	middle of using, are kept on the stack meanwhile, where a fault within
-	the filter nests. `teb` is the `%gs` offsets a stub saves at.
+	the filter nests. `teb` is the `%gs` offsets a stub saves at, and
+	`borrowed` what the stub had taken of the stack, see `scope_shims`.
 	Finding 425.
 	"""
 	index_va, offset, _fill = tls
@@ -16752,6 +16755,8 @@ def filter_wrapper(at, target, tls, teb):
 	out = bytearray(b"\x48\x81\xec") + struct.pack("<I", filter_frame())
 	for back in (False, True):
 		if back:
+			if borrowed:
+				out += b"\x48\x81\xc2" + struct.pack("<I", borrowed)
 			out += b"\xe8" + struct.pack("<i", target - (at + len(out) + 5))
 		for i, one in enumerate(teb):
 			# %gs:one to the stack through %r10, or back.
@@ -16772,49 +16777,102 @@ def filter_wrapper(at, target, tls, teb):
 	return bytes(out)
 
 
-def filter_wrappers(data, code, start, tls):
-	"""({filter's rva: its wrapper's}, their code) for the stub section
-	`code`, whose wrappers begin at `start`. None are wanted where no stub
-	reaches for the block."""
-	if not FILTER_RULE or tls is None \
-			or struct.pack("<BI", 0x25, TEB_TLS_POINTER) not in code:
-		return {}, b""
+def scope_shims(data, code, start, tls):
+	"""({(role, target's rva, borrowed): rva}, their code, [(begin, end)] of
+	those that move the stack, of those that do not) for the stub section
+	`code`, whose shims begin at `start`.
+
+	**What a scope names is told a frame, and a stub may have moved it.** A
+	function without a frame register is taken to have its frame at `%rsp`,
+	which in a stub that borrowed is that much too low: the filter and the
+	`__finally` read the wrong locals and the `__except` went on with the
+	stack still down. So for each, and each amount a stub borrows, there is
+	a shim that adds it. All of them, wanted or not, so that `verify` knows
+	from the original alone what stands here. Finding 427.
+
+	A filter's own, for nothing borrowed, is there where a stub reaches for
+	the thread's block. See `filter_wrapper`.
+	"""
+	tables = target_set.scope_tables(data).values()
+	if not FILTER_RULE or not tables:
+		return {}, b"", [], []
+	rows = sorted({(jump and "filter" or "finally", handler)
+	               for _where, scopes in tables
+	               for _low, _high, handler, jump in scopes if handler > 1}
+	              | {("landing", jump) for _where, scopes in tables
+	                 for _low, _high, _handler, jump in scopes if jump})
 	base = pe_image.headers(data).image_base
+	slots = tls is not None \
+		and struct.pack("<BI", 0x25, TEB_TLS_POINTER) in code
 	teb = ()
 	if TEB_SCRATCH is not None:
 		low, high = teb_placeholders(code)
 		if low:
 			teb = (teb_scratch_offset(),) + (
 				(teb_scratch_offset() + 8,) if high else ())
-	wrapped, out = {}, bytearray()
-	for target in sorted({one for _at, one in filter_fields(data)}):
-		at = start + len(out)
-		wrapped[target] = at - base
-		out += filter_wrapper(at, base + target, tls, teb)
-	return wrapped, bytes(out)
+	shims, out, framed, plain = {}, bytearray(), [], []
+	for borrowed in (0,) + BORROWS:
+		for role, target in rows:
+			at = start + len(out)
+			if role == "filter" and slots:
+				piece, kind = filter_wrapper(at, base + target, tls, teb,
+				                             borrowed), framed
+			elif borrowed:
+				# lea borrowed(%rsp),%rsp or add $borrowed,%rdx; jmp target
+				piece = (b"\x48\x8d\xa4\x24" if role == "landing"
+				         else b"\x48\x81\xc2") + struct.pack("<I", borrowed)
+				piece += encode_jump(at + len(piece) + 5, base + target)
+				kind = plain
+			else:
+				continue
+			shims[role, target, borrowed] = at - base
+			out += piece
+			kind.append((at - base, at - base + len(piece)))
+	return shims, bytes(out), framed, plain
 
 
-def wrapped_filters(original, patched, stubs, tls):
-	"""({wrapper's rva: filter's}, its first, what is wrong or None) of the
-	finished image, which has to hold what `filter_wrappers` makes for the
-	original, to the byte, and name it wherever a filter was named."""
-	fields = filter_fields(original)
-	names = [(struct.unpack_from("<I", patched, at)[0], target)
-	         for at, target in fields]
-	moved = [name for name, target in names if name != target]
+def scope_named(shims, row, borrowed, in_register):
+	"""(handler, jump) of a scope as a record names them whose code has
+	`borrowed` that much stack, `in_register` where the function has its
+	frame in one, which a filter and a `__finally` are then told."""
+	_low, _high, handler, jump = row
+	told = 0 if in_register else borrowed
+	if handler > 1:
+		handler = shims.get(("filter" if jump else "finally", handler, told),
+		                    handler)
+	return handler, shims.get(("landing", jump, borrowed), jump)
+
+
+def frame_registers(data):
+	"""{function's begin: byte 3 of its unwind block}: the register that has
+	its frame, if any, and where from."""
+	out = {}
+	for begin, _end, unwind in pe_image.functions(data):
+		at = rva_to_offset(data, unwind)
+		if at is not None and data[at + 3]:
+			out[begin] = data[at + 3]
+	return out
+
+
+def shims_built(original, patched, stubs, tls):
+	"""(shims, the first's rva, what is wrong or None) of the finished image,
+	which has to hold what `scope_shims` makes for the original, to the byte,
+	and name a filter's wrapper wherever the filter was named."""
 	vaddr, vsize, raddr, _rsize = stubs
-	first = min(moved, default=vaddr + vsize)
-	if not vaddr <= first <= vaddr + vsize:
-		return {}, vaddr + vsize, "a scope names a filter nowhere known"
 	code = patched[raddr:raddr + vsize]
 	base = pe_image.headers(patched).image_base
-	wrapped, want = filter_wrappers(original, code[:first - vaddr],
-	                                base + first, tls)
-	if code[first - vaddr:] != want:
-		return {}, first, "an exception filter's wrapper is not as built"
-	if any(name != wrapped.get(target, target) for name, target in names):
-		return {}, first, "a scope names another filter than it did"
-	return {at: target for target, at in wrapped.items()}, first, None
+	# How long they are does not depend on where they stand.
+	size = len(scope_shims(original, code, base + vaddr, tls)[1])
+	first = vaddr + vsize - size
+	shims, want, *_kinds = scope_shims(original, code[:vsize - size],
+	                                   base + first, tls)
+	if size > vsize or code[vsize - size:] != want:
+		return {}, vaddr + vsize, "the shims of the scopes are not as built"
+	for at, target in filter_fields(original):
+		if struct.unpack_from("<I", patched, at)[0] \
+				!= shims.get(("filter", target, 0), target):
+			return {}, first, "a scope names another filter than it did"
+	return shims, first, None
 
 
 def write_leb(value):
@@ -16934,7 +16992,7 @@ def pad_segments(data, stubs, existing, at_rva, counts):
 	return bytes(blob), chains
 
 
-def scope_segments(data, stubs, existing, at_rva, counts, wrapped=()):
+def scope_segments(data, stubs, existing, at_rva, counts, shims, borrowed):
 	"""`__C_specific_handler`'s scopes for the stubs. Returns what
 	`pad_segments` does.
 
@@ -16943,7 +17001,8 @@ def scope_segments(data, stubs, existing, at_rva, counts, wrapped=()):
 	in one. A record of a stub inside a `__try` chains to a copy of the
 	function's block whose scopes are those around the site, in their
 	order, each as long as the record. No window goes across an edge, see
-	`targets.scope_edges`. Finding 423.
+	`targets.scope_edges`. Finding 423. `borrowed` is {record's begin: how
+	far down it has the stack}, and `shims` what puts that right.
 	"""
 	tables = target_set.scope_tables(data)
 	starts = [begin for begin, _e, _u in existing]
@@ -16962,10 +17021,9 @@ def scope_segments(data, stubs, existing, at_rva, counts, wrapped=()):
 		chains[begin] = primary[0], primary[1], at_rva + len(blob)
 		blob += data[at:at + unwind.tail_offset + 4]
 		blob += struct.pack("<I", len(around))
-		for _low, _high, handler, jump in around:
-			if jump and handler in wrapped:
-				handler = wrapped[handler]
-			blob += struct.pack("<IIII", begin, end, handler, jump)
+		for row in around:
+			blob += struct.pack("<IIII", begin, end, *scope_named(
+				shims, row, borrowed.get(begin, 0), data[at + 3] & 15))
 		blob += data[behind:behind + COOKIE_DATA]
 		blob += b"\0" * (-len(blob) % 4)
 		counts["stub records inside a __try"] += 1
@@ -17027,7 +17085,8 @@ def map_segments(data, stubs, existing, at_rva, counts):
 
 
 def stub_unwind(extents, prologues, image_base, existing, xdata_rva,
-                helpers=(), frames=(), chains=None, filters=()):
+                helpers=(), frames=(), chains=None, filters=(), leaves=(),
+                registers=None):
 	"""Unwind data for every stub. Returns (xdata bytes, pdata bytes).
 
 	**A stub is a piece of the function it was cut out of, not a function.**
@@ -17047,6 +17106,10 @@ def stub_unwind(extents, prologues, image_base, existing, xdata_rva,
 	ABI lets a function omit unwind data only when it is a leaf that neither
 	moves `rsp` nor calls anything, so for those the unwinder's leaf
 	assumption is exactly right and `[rsp]` really is the return address.
+
+	`registers` is `frame_registers`'s: a chained record has to name the
+	register its function has its frame in, or Windows takes the frame to be
+	at %rsp, which `alloca` has moved. Finding 427.
 
 	Where the stub spilled, the block also carries a `UWOP_ALLOC_SMALL` at
 	the offset the `sub` ends, so the sixteen bytes are described rather than
@@ -17087,7 +17150,9 @@ def stub_unwind(extents, prologues, image_base, existing, xdata_rva,
 					                     UWOP_ALLOC_LARGE, frame // 8)
 			count = len(codes) // 2
 			flags = UNW_FLAG_CHAININFO if primary is not None else 0
-			xdata += struct.pack("<BBBB", 1 | (flags << 3), prologue, count, 0)
+			xdata += struct.pack("<BBBB", 1 | (flags << 3), prologue, count,
+			                     (registers or {}).get(primary[0], 0)
+			                     if primary is not None else 0)
 			xdata += codes
 			if count & 1:
 				xdata += b"\0\0"	# the code array is padded to an even count
@@ -17109,6 +17174,11 @@ def stub_unwind(extents, prologues, image_base, existing, xdata_rva,
 		                     FILTER_PROLOGUE, UWOP_ALLOC_LARGE,
 		                     filter_frame() // 8)
 		for begin, end in filters:
+			pdata.append((begin, end, xdata_rva + offset))
+	if leaves:
+		offset = len(xdata)
+		xdata += struct.pack("<BBBB", 1, 0, 0, 0)
+		for begin, end in leaves:
 			pdata.append((begin, end, xdata_rva + offset))
 	merged = sorted(existing + pdata)
 	out = bytearray()
@@ -23391,14 +23461,18 @@ def apply_all(binary, listing, output):
 		print(f"apply: {len(TAIL_SLOTS):,} short site(s) jump through the end "
 		      f"of a window within reach")
 
-	# The wrappers come last in the blob, whole functions. Finding 425.
-	filters_at = len(blob)
-	wrapped, code = filter_wrappers(bytes(data), bytes(blob),
-	                                stub_base + filters_at, tls_here)
+	# The shims come last in the blob, whole functions. Findings 425, 427.
+	shims, code, framed, plain = scope_shims(
+		bytes(data), bytes(blob), stub_base + len(blob), tls_here)
 	blob += code
-	if wrapped:
-		print(f"apply: {len(wrapped):,} exception filter(s) keep the "
-		      f"thread's slots for what they may resume")
+	if shims:
+		print(f"apply: {len(shims):,} shim(s) for what the scopes of a "
+		      f"`__try` name, {len(framed):,} of them keeping the thread's "
+		      f"slots for what a filter may resume")
+	astray = {frame for frame in STUB_FRAMES.values()} - set(BORROWS)
+	if shims and astray:
+		raise SystemExit(f"apply: a stub borrows {sorted(astray)} bytes of "
+		                 f"stack, which no shim gives back")
 
 	# **Before the section is made, because both change the blob.** The
 	# table names every placeholder by RVA and the callback is appended
@@ -23523,7 +23597,10 @@ def apply_all(binary, listing, output):
 	chains = {}
 	if HANDLER_RULE:
 		told, plainly = Counter(), existing_pdata(image)
-		for build, also in (pad_segments, ()), (scope_segments, (wrapped,)):
+		for build, also in (pad_segments, ()), (
+				scope_segments, (shims, {
+					begin: frame for (begin, _e, _s), prologue, frame
+					in zip(extents, prologues, frames) if prologue})):
 			more, given = build(image, held, plainly,
 			                    xdata_rva + len(segments), told, *also)
 			segments += more
@@ -23540,18 +23617,17 @@ def apply_all(binary, listing, output):
 	           for offset, length in fma_helper_extents()]
 	xdata, pdata = stub_unwind(extents, prologues, image_base, existing,
 	                           xdata_rva + len(segments), helpers, frames,
-	                           chains,
-	                           [(rva, rva + len(code) // len(wrapped))
-	                            for rva in sorted(wrapped.values())])
+	                           chains, framed, plain, frame_registers(image))
 	xdata = segments + xdata
 	# Not where no stub needs unwind data: see `header_problems`.
 	if xdata:
 		image, got = add_section(image, XDATA_NAME, xdata, UNWIND_FLAGS)
 		assert got == xdata_rva, "unwind section moved"
-	if wrapped:
+	if shims:
 		image = bytearray(image)
 		for at, target in filter_fields(bytes(data)):
-			struct.pack_into("<I", image, at, wrapped[target])
+			struct.pack_into("<I", image, at, shims.get(
+				("filter", target, 0), target))
 		image = bytes(image)
 	pdata_rva = next_section_rva(image)
 	image, got = add_section(image, PDATA_NAME, pdata, UNWIND_FLAGS)
@@ -24181,19 +24257,19 @@ def verify(original, patched, listing=None):
 			      f"sorted, and covers every byte of stub past the "
 			      f"{helper_base()}-byte pool")
 
-	# **What wraps a filter is compared whole**, and is no stub: it is left
-	# out of what reads those, and its name in a scope is put back before
-	# the sections are compared. See `filter_wrapper`. Finding 425.
-	wrapped, filters_at, as_named = {}, None, bytearray(b)
+	# **What the scopes name is compared whole**, and is no stub: it is left
+	# out of what reads those, and a filter's name in a scope is put back
+	# before the sections are compared. See `scope_shims`. Finding 425.
+	shims, shims_at, as_named = {}, None, bytearray(b)
 	if stubs is not None:
-		wrapped, filters_at, why = wrapped_filters(bytes(a), bytes(b), stubs,
-		                                           tls_for(original))
+		shims, shims_at, why = shims_built(bytes(a), bytes(b), stubs,
+		                                   tls_for(original))
 		if why:
 			print(f"verify: FAILED -- {why}", file=sys.stderr)
 			problems += 1
-		elif wrapped:
-			print(f"verify: {len(wrapped):,} exception filter(s) keep the "
-			      f"thread's slots for what they may resume")
+		elif shims:
+			print(f"verify: {len(shims):,} shim(s) for what the scopes of a "
+			      f"`__try` name are as built")
 			for at, target in filter_fields(bytes(a)):
 				struct.pack_into("<I", as_named, at, target)
 
@@ -24983,8 +25059,8 @@ def verify(original, patched, listing=None):
 
 	# `-w`, so an instruction is one line: a long one wrapped onto a second
 	# line left the alignment check below reading half its bytes.
-	until = [] if not wrapped else [
-		f"--stop-address=0x{pe_image.headers(b).image_base + filters_at:x}"]
+	until = [] if not shims else [
+		f"--stop-address=0x{pe_image.headers(b).image_base + shims_at:x}"]
 	done = subprocess.run(["objdump", "-d", "-w", "-j", ".avxsse", *until,
 	                       patched],
 	                      capture_output=True, text=True, errors="replace")
@@ -25208,7 +25284,8 @@ def verify(original, patched, listing=None):
 		loose, told = handler_check.handler_problems(
 			a, b, placed, returns_of(done.stdout, helper_call),
 			[row[0] + len(row[1]) for row in instructions
-			 if row[2].startswith("call")], wrapped)
+			 if row[2].startswith("call")], lambda row, borrowed, in_register:
+			 scope_named(shims, row, borrowed, in_register))
 		if loose:
 			print(f"verify: FAILED -- {len(loose):,} stub(s) an exception "
 			      f"would be handled otherwise in", file=sys.stderr)
