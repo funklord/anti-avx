@@ -13487,9 +13487,12 @@ SWITCH_RIP = re.compile(r"^(-?0x[0-9a-f]+)\(%rip\),%(\w+)$")
 SWITCH_BACK = 16			# how far back a dispatch may be spread
 # What `offset_join` reads: an offset out of a table, 32 bits signed or not,
 # or 16; and a `lea` that joins it to its base with a displacement.
-OFFSET_LOAD = re.compile(r"^(-?0x[0-9a-f]+)?\(%(\w+),%(\w+),([24])\),%(\w+)$")
+OFFSET_LOAD = re.compile(r"^(-?0x[0-9a-f]+)?\(%(\w+),%(\w+),([124])\),%(\w+)$")
 OFFSET_LEA = re.compile(r"^(-?0x[0-9a-f]+)\(%(\w+),%(\w+),1\),%(\w+)$")
-OFFSET_LAYOUT = {("movslq", "4"): "<i", ("mov", "4"): "<I",
+# The first where the index was multiplied beforehand, a second table being
+# read with it at another scale: dav1d's, four bytes to an entry. Finding 429.
+OFFSET_LAYOUT = {("movslq", "1"): "<i",
+                 ("movslq", "4"): "<i", ("mov", "4"): "<I",
                  ("movzwl", "2"): "<H", ("movzwq", "2"): "<H"}
 # How many `lea`s of one register are kept as what it may hold, how far
 # above its use one may stand, how many entries of a table with holes are
@@ -13881,6 +13884,10 @@ def offset_join(window):
 
 	The join is the one step every form has, and an offset loaded with a
 	scale and added to a register is little else. Finding 405.
+
+	Further off than `SWITCH_BACK` it is little else only where both name
+	the table: `movslq 0xfd9b8(%rdi,%r9,4),%r9` and, 23 rows on,
+	`lea 0xfd9b8(%r9,%rdi,1),%r9`. Finding 429.
 	"""
 	rows = list(window)
 	if not rows:
@@ -13899,13 +13906,14 @@ def offset_join(window):
 		extra, pair = int(match.group(1), 16), match.group(2, 3)
 	else:
 		return None
-	for row in rows[-2::-1]:
+	for k, row in enumerate(rows[-2::-1], 2):
 		# **Or the entry a constant picks**, read through the table's own
 		# register with nothing to scale, or by its own address: gcc kept
 		# the jump and knew the index. The table is where that register
 		# points, whichever entry this is. Finding 420.
 		fixed = SWITCH_PICKED.match(row[3] or "") \
-			if row[2] == "movslq" and mnemonic == "add" else None
+			if row[2] == "movslq" and mnemonic == "add" \
+			and k <= SWITCH_BACK else None
 		if fixed and fixed.group(2) in pair and pair[0] != pair[1]:
 			base = pair[pair[0] == fixed.group(2)]
 			if fixed.group(1) in (base, "rip"):
@@ -13919,7 +13927,10 @@ def offset_join(window):
 		if layout is None or into not in pair or pair[0] == pair[1]:
 			continue
 		base = pair[0] if into == pair[1] else pair[1]
-		return base, register, int(displacement or "0", 16), layout, extra
+		displacement = int(displacement or "0", 16)
+		if k > SWITCH_BACK and (not extra or extra != displacement):
+			continue
+		return base, register, displacement, layout, extra
 	return None
 
 
@@ -14150,7 +14161,7 @@ def switch_targets(instructions, binary, starts, again=None):
 	def joined(row):
 		"""Read the table whose offset `row` adds to its base, if it does."""
 		nonlocal dispatches
-		join = offset_join(window)
+		join = offset_join(longer)
 		if join is None:
 			return
 		base_register, register, displacement, layout, extra = join
@@ -19695,6 +19706,18 @@ def switch_selftest():
 # is Starfield's 0x1434a5eb8, whose load writes over its own base; the third
 # rav1e's 0x1801a7485; the fourth its 0x1801ea4ed. Finding 405.
 OFFSET_CASES = [
+	("a join far from its load, both naming the table, rav1e's 0x1801e9910",
+	 [("movslq", "0xfd9b8(%rdi,%r9,4),%r9")] + [("nop", "")] * 22
+	 + [("lea", "0xfd9b8(%r9,%rdi,1),%r9")],
+	 ("rdi", "rdi", 0xfd9b8, "<i", 0xfd9b8), None),
+	("and one that does not name it",
+	 [("movslq", "0xfd9b8(%rdi,%r9,4),%r9")] + [("nop", "")] * 22
+	 + [("add", "%rdi,%r9")], None, None),
+	("an index multiplied beforehand, rav1e's 0x1801e6553",
+	 [("lea", "0xfdd3b(%rip),%r11"), ("shl", "$0x2,%r9d"),
+	  ("vmovdqa", "-0x1d8(%r11,%r9,8),%ymm3"),
+	  ("movslq", "0x4(%r11,%r9,1),%r9"), ("add", "%r9,%r11")],
+	 ("r11", "r11", 4, "<i", 0), None),
 	("the base loaded again into another register",
 	 [("cmp", "$0xa1,%r10d"), ("ja", "0x1434a6197"),
 	  ("lea", "-0x34a5e9a(%rip),%rcx"), ("cltq", ""),

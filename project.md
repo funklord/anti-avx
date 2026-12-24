@@ -14190,6 +14190,28 @@ number that is easy to compute is not thereby the number the claim needs.
 **`make check` was green throughout.** Nothing in the suite exercises a borrowing run with a
 clashing passenger, which is why the fixture had to come from outside it.
 
+### Finding 429 -- a dispatch whose index was multiplied beforehand
+
+`rav1e.dll` has five of them, in dav1d's `cfl_ac`, which reads a shuffle and a jump by one index:
+
+    shl     $0x2,%r9d
+    vmovdqa -0x1d8(%r11,%r9,8),%ymm3
+    movslq  0x4(%r11,%r9,1),%r9
+    add     %r9,%r11
+    jmp     *%r11
+
+The load has no scale, which was what an offset's load was known by (Finding 405), so nothing
+kept a window off where these land. `verify` had said so, UNREAD, since Finding 419, and
+nobody read it. A sign-extended load with no scale is one as well now, four bytes to an
+entry. Fixture `switchscaled` puts a window over its second case: the old tool's image dies
+there.
+
+**The other two load the offset 23 rows ahead of the join**, and 16 were looked back over.
+Looking further for any join took arithmetic for tables, two in `faiss.dll`, which could hide
+an unread one. So that far off, both have to name the table: `movslq 0xfd9b8(%rdi,%r9,4),%r9`
+and `lea 0xfd9b8(%r9,%rdi,1),%r9`. `rav1e.dll` has none unread now, and five other images
+read the tables they did.
+
 ### Finding 428 -- a table that says nothing is still a table
 
 Seed 30762 was refused: "a call another handler state holds". gcc's table left out one call,

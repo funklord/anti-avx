@@ -5583,6 +5583,20 @@ vals:	.float	30.0, 40.0, 77.0
 """)
 
 
+# **And with its index multiplied beforehand**, as dav1d's assembly does where
+# it reads a second table by the same index: the load has no scale then, and
+# went unread. A window over the second case is the same death. Finding 429.
+PROGRAMS["switchscaled"] = (77, PROGRAMS["switchfar"][1].replace(
+	"leaq	here - 0x1000(%rip), %rcx	/* __ImageBase */",
+	"shll	$2, %eax").replace(
+	"movl	table - here + 0x1000(%rcx,%rax,4), %ecx\n"
+	"	leaq	here - 0x1000(%rip), %rax",
+	"leaq	table(%rip), %rcx\n"
+	"	movslq	(%rcx,%rax,1), %rax").replace(
+	"case0 - here + 0x1000", "case0 - table").replace(
+	"case1 - here + 0x1000", "case1 - table"))
+
+
 # **The same dispatch with its table out of reach**: the base comes from
 # memory, so no `lea` says where the table is, and a signed offset is not
 # MSVC's, from the image's base. The tool has to say that it does not know;
