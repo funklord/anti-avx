@@ -14190,6 +14190,53 @@ number that is easy to compute is not thereby the number the claim needs.
 **`make check` was green throughout.** Nothing in the suite exercises a borrowing run with a
 clashing passenger, which is why the fixture had to come from outside it.
 
+### Finding 419 -- random programs that pass values about
+
+**`tool/random_programs.py` makes C programs of five to ten functions** that hand 256-bit values to
+each other, directly and through pointers, in branches, loops and switches, builds each for
+Windows with clang or gcc, rewrites it, and compares what it prints under wine with the same
+compiler's Linux build under qemu. Finding 418's fault was in what lies between the checks: one
+form, one fixture, or one real program. What 1,900 seeds found:
+
+| what was wrong | what it did |
+|---|---|
+| a register saved at `(%rsp)` behind `pop` or `add`, where that is the return address | a crash on return |
+| a `switch` on a known index, one entry read by its own address, not seen as one | wrong values, and no word of it |
+| a function reached by pointer that only hands its argument back | a stale upper half |
+| a tail call by pointer, taken for the `switch` a few rows before it in the same register | an upper half read as zeroes |
+| `vmovss %xmm8,%xmm1,%xmm0`, which assemblers encode as a store, its fields read the usual way round | wrong values where `verify` did not refuse it |
+| a fixed address sixteen does not divide, as an operand of the SSE form | a crash |
+| two windows at one address, the longer refused | a site left |
+| a leaf's `switch` cases taken for functions | sites left |
+| `_mm_set_ss`, whose last source is its destination, with no register free | sites left; it is a `blendps` now |
+
+**An image built by the tool from 415 to 418 may write over a return address.** `frame_down` says
+where in a function its frame is not up, and no home space is lent there.
+
+**A jump to a sum whose table was not found says so now** (`summed_jump`): the second row had
+printed nothing. What cannot be read is reported, as every other unread table is.
+
+**gcc and clang disagree on seed 724, and both are right**: C leaves open which of two calls in
+one expression runs first, and these store to a common array. So the reference is built by the
+seed's own compiler. It looked like a register gcc keeps across a call to a function it knows
+not to write it; Finding 350 already covers that, and the bytes showed it held.
+
+**What a jump lands on is said only of the sum it goes to**, with nothing in between that another
+way could come in by; every other jump by pointer may go anywhere. Starfield holds none of the
+1,864 `vmovss` and `vmovsd` between registers in the store's encoding; clang's output does.
+
+**A `vzeroupper` in a callee is walked over**, not taken for what cleared the register. gcc zeroes
+xmm4, calls a function it knows to leave it alone, which ends in `vzeroupper`, and reads ymm4:
+what cleared the slot is the first of these. Taken for the source, it asked for a clear in four
+bytes with no room for one; taken for the end of the walk, as this first had it, the slot was
+stale, and `check-upper` said so where no random program had.
+
+**`anti-avx` shows the check that failed**, where it printed the log's last lines, which are the
+checks after it.
+
+`check-pe`: `framedown`, `ripload`, `switchfixed`, `cleartwin`, `leafswitch`, `storeform`,
+`setss`, `tailswitch`, each failing before. `check-random` runs sixty seeds.
+
 ### Finding 418 -- what a call brings back in ymm0
 
 **A returned `__m256` read as zeroes.** Finding 409's walk back from a 256-bit read, looking for

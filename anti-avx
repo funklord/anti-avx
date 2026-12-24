@@ -102,10 +102,15 @@ def run(step, command, log):
 		done = subprocess.run(command, stdout=out, stderr=subprocess.STDOUT,
 		                      cwd=log.parent)
 	if done.returncode != 0:
-		print(f"anti-avx: {step} failed; the last lines of {log}:",
+		print(f"anti-avx: {step} failed; from {log}:",
 		      file=sys.stderr)
 		lines = Path(log).read_text(errors="replace").splitlines()
-		for line in lines[-15:]:
+		# `verify` goes on after a check that failed, so what failed may
+		# stand far from the end. The first of its lines say where.
+		failed = [i for i, line in enumerate(lines) if "FAILED" in line]
+		shown = sorted({k for i in failed[:4] for k in range(i, i + 4)
+		                if k < len(lines)}) or range(len(lines))[-15:]
+		for line in (lines[k] for k in shown):
 			print(f"    {line}", file=sys.stderr)
 		return False
 	return True

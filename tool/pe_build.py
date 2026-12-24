@@ -7004,6 +7004,261 @@ table:	.long	2b - table, 1b - table, 2b - table
 """)
 
 
+# **Behind a frame that is down, `(%rsp)` is the return address** and no home
+# space: the `vmovd` clears a slot, needs a register for it, and a jump to
+# anywhere may read them all. Finding 419.
+PROGRAMS["framedown"] = (77, """
+	.text
+	.globl _start
+_start:
+	subq	$40, %rsp
+	movl	$1, %eax
+	leaq	5f(%rip), %r11
+	testl	%esp, %esp
+	je	6f
+	call	*%r11
+	vextractf128 $1, %ymm0, %xmm2
+	vcvttss2si %xmm2, %eax		/* 77 + 0 */
+	addq	$40, %rsp
+	ret
+6:	ud2
+	.fill	150, 2, 0xc189		/* mov %eax,%ecx: no padding */
+5:	pushq	%rsi
+	subq	$32, %rsp
+	vmovups	val(%rip), %ymm0
+	call	7f
+	addq	$32, %rsp
+	popq	%rsi
+	leaq	8f(%rip), %r10
+	vmovd	%eax, %xmm0
+	jmp	*%r10
+	.fill	150, 2, 0xc189		/* mov %eax,%ecx: no padding */
+7:	ret
+	.fill	150, 2, 0xc189		/* mov %eax,%ecx: no padding */
+8:	vaddps	val(%rip), %ymm0, %ymm0
+	ret
+	.fill	150, 2, 0xc189		/* mov %eax,%ecx: no padding */
+func_end:
+	.fill	100, 2, 0x0b0f
+	.balign	32, 0xcc
+val:	.float	1.0, 2.0, 3.0, 4.0, 77.0, 6.0, 7.0, 8.0
+""")
+
+
+# **A fixed address sixteen does not divide, read whole**: each half of it
+# is an operand legacy SSE wants aligned. Finding 419.
+PROGRAMS["ripload"] = (77, """
+	.text
+	.globl _start
+_start:
+	subq	$40, %rsp
+	vcvttps2dq val+4(%rip), %ymm0
+	vpaddd	odd(%rip), %ymm0, %ymm0
+	vextracti128 $1, %ymm0, %xmm1
+	vmovd	%xmm1, %eax		/* 70 + 7 */
+	addq	$40, %rsp
+	ret
+func_end:
+	.fill	100, 2, 0x0b0f
+	.balign	32, 0xcc
+val:	.float	0.0, 1.0, 2.0, 3.0, 4.0, 70.0, 6.0, 7.0, 8.0
+odd:	.long	1, 2, 3, 4, 7, 6, 7, 8
+""")
+
+
+# **A `switch` whose index the compiler knew and whose jump it kept**: the
+# entry is read by its own address. The case is four bytes behind padding,
+# which a window would otherwise take along. Finding 419.
+PROGRAMS["switchfixed"] = (77, """
+	.text
+	.globl _start
+_start:
+	subq	$40, %rsp
+	vmovups	val(%rip), %ymm0
+	movslq	table+4(%rip), %rdx
+	leaq	table(%rip), %rcx
+	addq	%rcx, %rdx
+	jmp	*%rdx
+	.balign	16
+1:	ud2
+	.fill	150, 2, 0xc189		/* mov %eax,%ecx: no padding */
+	nopw	0x0(%rax,%rax,1)
+2:	vmovups	%ymm0, %ymm1
+	jmp	3f
+	.fill	150, 2, 0xc189		/* mov %eax,%ecx: no padding */
+3:	vextractf128 $1, %ymm1, %xmm2
+	vcvttss2si %xmm2, %eax
+	addq	$40, %rsp
+	ret
+func_end:
+	.fill	100, 2, 0x0b0f
+	.balign	32, 0xcc
+val:	.float	1.0, 2.0, 3.0, 4.0, 77.0, 6.0, 7.0, 8.0
+table:	.long	1b - table, 2b - table, 1b - table
+""")
+
+
+# **Two windows at one address, one of them refused.** The first `vmovss`
+# places alone, and as what the `vxorps` after it takes along it cannot be
+# built, being a clearing writer as well. Finding 419.
+PROGRAMS["cleartwin"] = (77, """
+	.text
+	.globl _start
+_start:
+	subq	$40, %rsp
+	leaq	5f(%rip), %rax
+	vmovups	val(%rip), %ymm0
+	vmovups	val(%rip), %ymm1
+	movl	$1, %ecx
+	jmp	2f
+	.fill	150, 2, 0xc189		/* mov %eax,%ecx: no padding */
+2:	vmovss	val(%rip), %xmm1
+	vxorps	%xmm0, %xmm0, %xmm0
+	call	*%rax
+	addq	$40, %rsp
+	ret
+	.fill	150, 2, 0xc189		/* mov %eax,%ecx: no padding */
+5:	vaddps	%ymm1, %ymm0, %ymm0
+	vaddps	val(%rip), %ymm0, %ymm0
+	vextractf128 $1, %ymm0, %xmm2
+	vcvttss2si %xmm2, %eax		/* 77 + 0 + 0 */
+	ret
+func_end:
+	.fill	100, 2, 0x0b0f
+	.balign	32, 0xcc
+val:	.float	1.0, 2.0, 3.0, 4.0, 77.0, 6.0, 7.0, 8.0
+""")
+
+
+# **A leaf's own `switch`**, with no `.pdata` entry to say the cases are one
+# function: the case is a load and runs into the next, so cut there it was
+# a piece that ends nowhere, and stayed VEX. What follows is no code, or the
+# leaf would be taken whole. Finding 419.
+PROGRAMS["leafswitch"] = (77, """
+	.text
+	.globl _start
+_start:
+	subq	$40, %rsp
+	movl	%esp, %ecx
+	andl	$1, %ecx
+	incl	%ecx
+	call	leaf
+	call	next
+	vextractf128 $1, %ymm0, %xmm2
+	vcvttss2si %xmm2, %eax		/* 77 */
+	addq	$40, %rsp
+	ret
+func_end:
+	.fill	16, 1, 0xcc
+	.balign	32, 0xcc
+leaf:
+	leaq	table(%rip), %rax
+	movslq	(%rax,%rcx,4), %rdx
+	addq	%rax, %rdx
+	jmp	*%rdx
+1:	vxorps	%xmm1, %xmm1, %xmm1
+	jmp	3f
+2:	vmovups	val(%rip), %ymm1
+3:	vmaxps	%ymm1, %ymm1, %ymm0
+	ret
+	nopl	0x0(%rax)
+next:	ret
+	.fill	16, 1, 0x06		/* not an instruction, nor padding */
+	.balign	32, 0xcc
+val:	.float	1.0, 2.0, 3.0, 4.0, 77.0, 6.0, 7.0, 8.0
+table:	.long	1b - table, 2b - table, 3b - table
+""")
+
+
+# **A register move encoded as the store it also is**, which an assembler
+# writes where that is a byte shorter: the destination is in ModRM.rm. Read
+# from ModRM.reg, `vmovss` wrote its source and left the rest. Finding 419.
+PROGRAMS["storeform"] = (77, """
+	.text
+	.globl _start
+_start:
+	subq	$40, %rsp
+	vmovups	val+4(%rip), %xmm1
+	vmovups	val(%rip), %xmm8
+	vxorps	%xmm0, %xmm0, %xmm0
+	vmovss	%xmm8, %xmm1, %xmm0	/* 1, 3, 4, 77 */
+	vxorps	%xmm8, %xmm8, %xmm8
+	vshufps	$0xff, %xmm0, %xmm0, %xmm2
+	vcvttss2si %xmm2, %eax
+	addq	$40, %rsp
+	ret
+func_end:
+	.fill	100, 2, 0x0b0f
+	.balign	32, 0xcc
+val:	.float	1.0, 2.0, 3.0, 4.0, 77.0, 6.0, 7.0, 8.0
+""")
+
+
+# **A clearing writer whose last source is its destination** and which was
+# given no register to put that in. A blend needs none. Finding 419.
+PROGRAMS["setss"] = (77, """
+	.text
+	.globl _start
+_start:
+	subq	$40, %rsp
+	leaq	2f(%rip), %r10
+	vmovups	val(%rip), %ymm0
+	call	*%r10
+	vaddps	val(%rip), %ymm0, %ymm0
+	vextractf128 $1, %ymm0, %xmm2
+	vcvttss2si %xmm2, %eax		/* 77 + 0 */
+	addq	$40, %rsp
+	ret
+	.fill	150, 2, 0xc189		/* mov %eax,%ecx: no padding */
+2:	vxorps	%xmm1, %xmm1, %xmm1
+	vmovss	%xmm0, %xmm1, %xmm0
+	ret
+	.fill	150, 2, 0xc189		/* mov %eax,%ecx: no padding */
+func_end:
+	.fill	100, 2, 0x0b0f
+	.balign	32, 0xcc
+val:	.float	1.0, 2.0, 3.0, 4.0, 77.0, 6.0, 7.0, 8.0
+""")
+
+
+# **A tail call through the register a `switch` before it jumped by** is not
+# that `switch` again: taken for one, the function had one way out, and what
+# comes back in ymm0 was read as cleared by it. Finding 419.
+PROGRAMS["tailswitch"] = (77, """
+	.text
+	.globl _start
+_start:
+	subq	$40, %rsp
+	movl	%esp, %ecx
+	andl	$1, %ecx
+	call	3f
+	vextractf128 $1, %ymm0, %xmm2
+	vcvttss2si %xmm2, %eax
+	addq	$40, %rsp
+	ret
+	.balign	16
+3:	testl	%ecx, %ecx
+	je	4f
+	leaq	table(%rip), %rdx
+	movslq	(%rdx,%rcx,4), %rax
+	addq	%rdx, %rax
+	jmp	*%rax
+1:	nop
+2:	vxorps	%xmm0, %xmm0, %xmm0
+	ret
+4:	leaq	5f(%rip), %rax
+	jmp	*%rax
+	.balign	16
+5:	vmovups	val(%rip), %ymm0
+	ret
+func_end:
+	.fill	100, 2, 0x0b0f
+	.balign	32, 0xcc
+val:	.float	1.0, 2.0, 3.0, 4.0, 77.0, 6.0, 7.0, 8.0
+table:	.long	1b - table, 2b - table, 1b - table
+""")
+
+
 PROGRAMS["clearheld"] = (77, """
 	.text
 	.globl _start

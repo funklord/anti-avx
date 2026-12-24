@@ -173,6 +173,22 @@ def registers_of(vex, tail):
 	return destination, vex["vvvv"]
 
 
+def turned(vex, tail):
+	"""`(vex, tail)` with the destination in ModRM.reg, where it was in rm.
+
+	**A register move has two encodings**, and an assembler takes the one
+	that stores for `vmovss %xmm8,%xmm1,%xmm0`, a byte shorter because the
+	high register is then in the field a short prefix extends. Its source
+	is where `registers_of` reads the destination. Finding 419.
+	"""
+	if vex["map"] != 1 or vex["pp"] not in (2, 3) or tail[0] != 0x11 \
+			or tail[1] >> 6 != 3:
+		return vex, tail
+	reg, rm = (tail[1] >> 3) & 7, tail[1] & 7
+	return dict(vex, R=vex["B"], B=vex["R"]), \
+		bytes((0x10, 0xC0 | rm << 3 | reg)) + tail[2:]
+
+
 def rip_relative(tail):
 	"""True if the memory operand is RIP+disp32."""
 	modrm = tail[1]
@@ -516,6 +532,9 @@ def fma_mem_piece(vex, tail, prefix, opcode, reg, delta, address, encoding,
 	same point. Finding 300.
 	"""
 	if rip_relative(tail):
+		if inplace.ALIGN_GUARD and opcode[-1:] != b"\x10" \
+				and (rip_target(tail, address, len(encoding)) + delta) % 16:
+			return None		# See `narrow_piece`. Finding 419.
 		out = encode_mem(prefix, opcode, reg, vex, tail, address, encoding,
 		                 at)
 		if out is None:
@@ -2349,6 +2368,11 @@ def flags_dead_after(instructions, positions, index, limit=40):
 	return False
 
 
+# `blendps` and `blendpd` taking all but the low element from the source.
+LOW_ELEMENT_BLEND = {"vmovss": (b"\x0f\x3a\x0c", 0xE),
+                     "vmovsd": (b"\x0f\x3a\x0d", 2)}
+
+
 def lower_vex(address, encoding, operands, mnemonic, at, scratch=None,
               pool=0, reasons=None):
 	"""Lower one VEX instruction for execution at `at`. Bytes, or None.
@@ -2445,6 +2469,7 @@ def lower_vex(address, encoding, operands, mnemonic, at, scratch=None,
 		if reasons is not None:
 			reasons["lower: no modrm"] += 1
 		return None
+	vex, tail = turned(vex, tail)
 	fields = inplace.split_operands(operands)
 	registers = [o for o in fields if not o.startswith("$")]
 
@@ -2471,6 +2496,12 @@ def lower_vex(address, encoding, operands, mnemonic, at, scratch=None,
 			# So src2 is preserved in a scratch and the operand order is
 			# kept exactly as the VEX form had it.
 			source2 = (vex["B"] << 3) | (tail[1] & 7)
+			# **`_mm_set_ss` needs none**: the low element stays and the
+			# rest comes from the other register, which is a blend.
+			# Finding 419.
+			if mnemonic in LOW_ELEMENT_BLEND:
+				opcode, taken = LOW_ELEMENT_BLEND[mnemonic]
+				return encode_rr(0x66, opcode, destination, source, taken)
 			if scratch is None or scratch in (destination, source, source2):
 				if reasons is not None:
 					reasons["lower: the aliased form has no usable scratch"] += 1
@@ -4161,6 +4192,45 @@ def window_borrow(home, start, window):
 	return offset
 
 
+def frame_down(home, i):
+	"""The addresses of a function at which its frame is not up, by function.
+
+	**`(%rsp)` is the home space only while the frame stands.** Before it
+	and after it that is the return address, and `pop %rsi; vzeroupper; ret`
+	had `%r11` saved over it. A row is one of these inside the prologue,
+	behind something that moves `rsp` with no transfer of control since, or
+	where nothing moves it before the `ret` or the jump out of the function
+	ahead. Finding 419.
+	"""
+	_starts, ranges, _usable, state = home
+	cache = state.setdefault("down_cache", {})
+	if i in cache:
+		return cache[i]
+	start, end = ranges[i]
+	prologue = state["prologue"].get(start, start)
+	down, run, moved = set(), [], False
+	for address, mnemonic, operands in function_rows(state, ranges, i):
+		run.append(address)
+		if address < prologue or moved:
+			down.add(address)
+		if mnemonic.startswith("ret") or mnemonic.startswith("jmp"):
+			target = scratch_finder.branch_target(operands)
+			leaves = mnemonic.startswith("ret") or (
+				target is not None and not start <= target < end) or (
+				target is None and address not in SWITCH_JUMPS)
+			if leaves and not moved:
+				down.update(run)
+		if mnemonic.startswith(CONTROL_PREFIXES):
+			run, moved = [], False
+		elif address >= prologue and (
+				mnemonic.startswith(("push", "pop", "leave"))
+				or RSP_WRITTEN.search(operands)
+				and not RSP_COPY.match(operands)):
+			moved = True
+	cache[i] = down
+	return down
+
+
 def home_space_free(home, address):
 	"""True if the function containing `address` can lend its home space."""
 	if home is None:
@@ -4169,7 +4239,7 @@ def home_space_free(home, address):
 	i = bisect.bisect_right(starts, address) - 1
 	if i < 0 or address >= ranges[i][1]:
 		return False
-	return usable[i]
+	return usable[i] and address not in frame_down(home, i)
 
 
 def swallowed_borrow(plain, address, encoding, operands, mnemonic, home,
@@ -4726,6 +4796,12 @@ def narrow_piece(vex, tail, delta, address, length, at, scratch=None):
 	target = rip_target(tail, address, length)
 	if target is None:
 		return None
+	# **A fixed address may be no more aligned than another**: a `float`
+	# array read from an index the compiler knew. Finding 419.
+	if inplace.ALIGN_GUARD and (target + delta) % 16 \
+			and inplace.needs_alignment(narrow, tail):
+		return None if scratch is None else unaligned_split(
+			narrow, tail, "", None, b"", scratch, (target + delta, at))
 	# The encoding's length does not depend on the displacement's value -- a
 	# RIP operand is always disp32 -- so it can be measured before the
 	# displacement that needs it has been worked out.
@@ -7533,7 +7609,7 @@ def lower_ymm_span(entries, base, helper, at, pool, block=None,
 					staged = load + operate
 			piece = staged if staged is not None else narrow_piece(
 				high_vex, high_tail, delta, address, len(encoding),
-				at + len(body))
+				at + len(body), scratch=helper)
 			if piece is None:
 				return refuse("loadop high half cannot be narrowed")
 			body += piece
@@ -9665,6 +9741,7 @@ WRITER_CLEARS = True
 # the addresses a pointer may hold; and the import table's extent. Filled
 # by `analysis_context`. Finding 418.
 SWITCH_JUMPS = {}
+SWITCH_SINCE = {}		# {such a jump: where its sum began}
 SWITCH_LANDINGS = {}
 TAKEN_TARGETS = set()
 IMPORT_SLOTS = [0, 0]
@@ -9748,16 +9825,20 @@ class UpperFlow:
 
 	def passes(self, entry, register):
 		"""Whether some way through the function writes none of `register`.
-		A call on the way is taken to write nothing, which errs to yes."""
+		A call on the way is taken to write nothing, and a jump by pointer
+		to go to what writes nothing, which errs to yes."""
 		key = entry, register
 		if key not in self.passed:
 			seen, work, found = {entry}, [entry], False
 			while work and not found:
 				position = work.pop()
-				if self.write(position, register) is not None:
+				if self.write(position, register) is not None \
+						and self.instructions[position][2] \
+						not in UPPER_HALF_KILLERS:
 					continue
-				found = self.instructions[position][2].startswith("ret")
-				ahead = self.onward(position)[0]
+				ahead, all_of_them = self.onward(position)
+				found = not all_of_them \
+					or self.instructions[position][2].startswith("ret")
 				work += [one for one in ahead if one not in seen]
 				seen.update(ahead)
 			self.passed[key] = found
@@ -9812,7 +9893,14 @@ class UpperFlow:
 		"""(narrow, others) for the ways in `starts`; see `upper_writers`.
 		A way is `(position, inclusive, inside)`, `inside` being true in a
 		function entered from its end: its beginning leads nowhere new, as
-		what is before the call has been queued with it."""
+		what is before the call has been queued with it.
+
+		**A `vzeroupper` in another function is walked over.** What runs
+		one before it returns or calls hands no ymm over, so where the
+		reader reads one all the same, its upper half was nought before:
+		gcc zeroes xmm4, calls what it knows to leave it alone, and reads
+		ymm4. What cleared it is what stands before the `vzeroupper`.
+		`inside` is `CALLER` from a function's beginning on. Finding 419."""
 		narrow, others = [], False
 		wants = set() if wants is None else wants
 		seen, work = set(starts), list(starts)
@@ -9839,7 +9927,9 @@ class UpperFlow:
 					continue
 			elif inclusive:
 				done = self.write(position, register)
-				if done is not None:
+				if done is not None and not (inside is not None
+				                             and mnemonic
+				                             in UPPER_HALF_KILLERS):
 					if done:
 						narrow.append(position)
 					else:
@@ -9848,7 +9938,7 @@ class UpperFlow:
 			if position == inside:
 				continue
 			ways, unknown = self.ways(position)
-			if inside is not None:
+			if inside not in (None, CALLER):
 				# What is entered from elsewhere is not on the way from
 				# this function's beginning to its end.
 				within = self.bodies[inside][2]
@@ -9857,10 +9947,13 @@ class UpperFlow:
 				others = True
 				wants.add((register, "entry"))
 			for way in ways:
-				queue((*way, inside))
+				up = inside is None and not way[1] \
+					and self.instructions[way[0]][2].startswith("call")
+				queue((*way, CALLER if up else inside))
 		return sorted(set(narrow)), others
 
 
+CALLER = -1
 _FLOW = [None, None]
 
 
@@ -9884,17 +9977,18 @@ def pointer_writers(flow, wants):
 	"return")`: what can have cleared the register on its way into a function
 	entered through a pointer, or back from one."""
 	found, done, wants = {}, set(), set(wants)
-	leaving, entered = [], []
+	leaving, entered, entries = [], [], []
 	rows = flow.instructions
 	if wants:
 		for position, row in enumerate(rows):
 			if row[2].startswith(("call", "jmp")) \
 					and (row[3] or "").startswith("*") \
 					and row[0] not in SWITCH_JUMPS and not imported_call(row):
-				leaving.append((position, False, None))
+				leaving.append((position, False, CALLER))
 		for address in TAKEN_TARGETS:
 			entry = address_position(rows, address)
 			if entry is not None:
+				entries.append(entry)
 				entered += [(one, False, entry)
 				            for one in flow.body(entry)[0]]
 	while wants - done:
@@ -9904,6 +9998,10 @@ def pointer_writers(flow, wants):
 		narrow, _others = flow.writers(
 			leaving if kind == "entry" else entered, register, more)
 		wants |= more
+		# **And through one that only hands its argument back.**
+		if kind == "return" and any(flow.passes(entry, register)
+		                            for entry in entries):
+			wants.add((register, "entry"))
 		for writer in narrow:
 			found.setdefault(rows[writer][0], set()).add(register)
 	return found
@@ -9929,8 +10027,10 @@ def upper_writers(instructions, index, register, blocked, sources,
 	"""
 	flow = upper_flow(instructions, blocked, sources)
 	ways, unknown = flow.ways(index)
-	narrow, others = flow.writers([(*way, None) for way in ways], register,
-	                              wants)
+	narrow, others = flow.writers(
+		[(*way, None if way[1]
+		  or not instructions[way[0]][2].startswith("call") else CALLER)
+		 for way in ways], register, wants)
 	if unknown and wants is not None:
 		wants.add((register, "entry"))
 	return narrow, others or unknown
@@ -10529,7 +10629,12 @@ def unit_candidate(instructions, plain, index, blocked, home,
 			instructions[last]
 		nxt_vex = inplace.decode_vex(nxt_encoding)
 		wide_next = nxt_vex is not None and nxt_vex["L"]
-		if not wide_next and window >= 5:
+		# **A short writer that clears a slot is taken as well**: it is in a
+		# window or it stays, and between two that were long enough it had
+		# none. Finding 419.
+		if not wide_next and window >= 5 and (
+				nxt_address not in CLEARING_WRITERS
+				or len(nxt_encoding) >= 5):
 			break			# long enough, and nothing left to absorb
 		stop = None
 		if nxt_address != window_start + window:
@@ -10580,6 +10685,8 @@ def unit_candidate(instructions, plain, index, blocked, home,
 			clears = CLEARING_WRITERS.get(nxt_address)
 			if clears:
 				told = take(last, ("narrow", min(clears)))
+				if told is not None and window >= 5:
+					break
 				if told is not None:
 					return refuse("neighbour names " + told)
 			else:
@@ -13271,6 +13378,8 @@ SWITCH_ADD = re.compile(r"^%(\w+),%(\w+)$")
 # gcc's form, read by `switch_relative`: `movslq (%rdx,%rcx,4),%rax` from
 # a table whose address `lea 0x22ac9(%rip),%rdx` put in the base.
 SWITCH_RELATIVE = re.compile(r"^\(%(\w+),%(\w+),4\),%(\w+)$")
+# One entry of it read by its own address, the index being known.
+SWITCH_FIXED = re.compile(r"^-?0x[0-9a-f]+\(%rip\),\s*%(\w+)$")
 SWITCH_RIP = re.compile(r"^(-?0x[0-9a-f]+)\(%rip\),%(\w+)$")
 SWITCH_BACK = 16			# how far back a dispatch may be spread
 # What `offset_join` reads: an offset out of a table, 32 bits signed or not,
@@ -13519,6 +13628,18 @@ def switch_relative(window):
 		if into in pair and holds in pair and holds != into:
 			table = holds
 			break
+	else:
+		# **Or the one entry a constant picks, by its own address**, where
+		# gcc knew the index and kept the jump:
+		#     movslq 0x8b05(%rip),%rdx
+		#     lea    0x8afb(%rip),%rcx
+		# Finding 419.
+		for prior in back:
+			match = SWITCH_FIXED.match(prior[3] or "")
+			if prior[2] == "movslq" and match and match.group(1) in pair \
+					and pair[0] != pair[1]:
+				table = pair[pair[0] == match.group(1)]
+				break
 	if table is None:
 		return None
 	for prior in back:
@@ -13605,6 +13726,34 @@ def case_index(window):
 				break
 		return int(match.group(1), 16), length
 	return None
+
+
+def summed_jump(window):
+	"""`(address, since)` of the sum the window's last row jumps to, or None.
+
+	A table's offset and its base are added up right before the jump, where
+	nothing else has written the register since. `since` is where what was
+	added to came from, so that a label between the two can be looked for:
+	past one the register may hold another way's sum. It is None where the
+	window does not go back so far. Pure. Finding 419.
+	"""
+	rows = list(window)
+	wide = (rows[-1][3] or "")[2:].strip()
+	found = None
+	for prior in rows[-2::-1]:
+		if prior[2].startswith(CONTROL_PREFIXES):
+			break
+		fields = inplace.split_operands(prior[3] or "")
+		if not fields or prior[2].startswith(("cmp", "test")) \
+				or GPR_SPELLINGS.get(fields[-1][1:]) != wide:
+			continue
+		if found is not None:
+			return found, prior[0]
+		if not (prior[2] == "add" and fields[0].startswith("%")
+		        or prior[2] == "lea" and OFFSET_LEA.match(prior[3] or "")):
+			return None
+		found = prior[0]
+	return None if found is None else (found, None)
 
 
 def offset_join(window):
@@ -13883,6 +14032,7 @@ def switch_targets(instructions, binary, starts):
 	SWITCH_DATA.clear()
 	SWITCH_UNREAD.clear()
 	SWITCH_JUMPS.clear()
+	SWITCH_SINCE.clear()
 	reads = {}		# {table key: targets}
 	SWITCH_MERGED = ([], [], 0)
 	for row in instructions:
@@ -13905,10 +14055,18 @@ def switch_targets(instructions, binary, starts):
 				SWITCH_UNREAD.append(row[0])
 		if mnemonic != "jmp" or not operands.startswith("*%"):
 			continue
-		aimed = {target for _where, named in near(
-			aims.get(operands[2:], ()), row[0]) for target in named}
-		if aimed:
-			SWITCH_JUMPS.setdefault(row[0], set()).update(aimed)
+		# **What lands where is said only of the sum this jump goes to.** A
+		# tail call through a pointer in the same register, a few rows
+		# behind a `switch`, was given the table's cases, and so was taken
+		# for a function's only by its other exits. Finding 419.
+		joins = near(aims.get(operands[2:], ()), row[0])
+		aimed = bool(joins)
+		summed = summed_jump(window)
+		if summed is not None and summed[1] is not None:
+			SWITCH_SINCE[row[0]] = summed[1]
+			for where, named in joins:
+				if where == summed[0]:
+					SWITCH_JUMPS.setdefault(row[0], set()).update(named)
 		offset = switch_dispatch(window)
 		# gcc's tables hold offsets from the table itself, signed; MSVC's
 		# hold RVAs. `origin` is what an entry is added to. Finding 382.
@@ -13916,8 +14074,10 @@ def switch_targets(instructions, binary, starts):
 		if offset is None:
 			table = switch_relative(window)
 			if table is None:
-				where, read = landing.get(operands[2:], (0, True))
-				if not read and 0 < row[0] - where <= OFFSET_NEAR:
+				where, read = landing.get(operands[2:], (0, None))
+				if read is None or row[0] - where > OFFSET_NEAR:
+					read = aimed or summed is None
+				if not read:
 					SWITCH_UNREAD.append(row[0])
 				continue
 			offset, origin, layout = table - base, table, "<i"
@@ -13951,7 +14111,8 @@ def switch_targets(instructions, binary, starts):
 		index_table(switch_index(window), len(entries))
 		if len(entries) >= 2:
 			found.update(entries)
-			SWITCH_JUMPS.setdefault(row[0], set()).update(entries)
+			if row[0] in SWITCH_SINCE:
+				SWITCH_JUMPS.setdefault(row[0], set()).update(entries)
 			tables.add(base + offset)
 	return found, len(tables), dispatches
 
@@ -14290,6 +14451,13 @@ def analysis_context(binary, listing):
 	TAKEN_TARGETS.update(taken)
 	TAKEN_TARGETS.update(rva_table_entries(binary))
 	SWITCH_LANDINGS.clear()
+	# **Not where another way comes in between**, which may bring the sum
+	# of another table: such a jump is one of unknown targets.
+	labels = sorted(blocked)
+	for origin in list(SWITCH_JUMPS):
+		k = bisect.bisect_right(labels, SWITCH_SINCE[origin])
+		if k < len(labels) and labels[k] <= origin:
+			del SWITCH_JUMPS[origin]
 	for origin, targets in SWITCH_JUMPS.items():
 		for target in targets:
 			SWITCH_LANDINGS.setdefault(target, []).append(origin)
@@ -14791,7 +14959,17 @@ def collect(binary, listing, context=None):
 	described = inplace.function_ranges(binary)
 	entries = data = None
 	if LEAF_ENTRIES:
-		entries = set(INDIRECT_TARGETS) | outside.call_targets(
+		# **A case a leaf's own `switch` reaches is inside it**, as a jump's
+		# target is: cut there, it was pieces that end at a `jmp *` or run
+		# into the next case. One dispatch in a leaf is enough, since a jump
+		# is also given the tables joined to its register nearby, which may
+		# be another function's; the piece this leaves whole is judged as
+		# any other is. Finding 419.
+		cases = {target for target, origins in SWITCH_LANDINGS.items()
+		         if target not in TAKEN_TARGETS and not all(
+			         inplace.covered_by(described, origin, 1)
+			         for origin in origins)}
+		entries = INDIRECT_TARGETS - cases | outside.call_targets(
 			[row for row in plain if row[2].startswith("call")])
 		data = {row[0] for row in plain if row[2] == "(bad)"
 		        and in_switch_data(row[0], row[0] + len(row[1]))}
@@ -18861,6 +19039,13 @@ SWITCH_RELATIVE_CASES = [
 	  (0x14000153b, bytes(3), "add", "%rdx,%rax"),
 	  (0x14000153e, bytes(2), "jmp", "*%rax")],
 	 0x140024000),
+	("one entry, by its own address",
+	 [(0x1000, bytes(7), "movslq", "0x2005(%rip),%rdx"),
+	  (0x1007, bytes(3), "mov", "%rcx,%rax"),
+	  (0x100a, bytes(7), "lea", "0x1ffb(%rip),%rcx"),
+	  (0x1011, bytes(3), "add", "%rcx,%rdx"),
+	  (0x1014, bytes(2), "jmp", "*%rdx")],
+	 0x300c),
 	("the add the other way round, a negative displacement",
 	 [(0x1000, bytes(7), "lea", "-0x100(%rip),%rdx"),
 	  (0x1007, bytes(4), "movslq", "(%rdx,%rcx,4),%rax"),
@@ -21675,8 +21860,13 @@ def place_stubs(candidates, stub_base, spill_base=0, reasons=None,
 		if not offers:
 			break
 		spans = [(found[0], found[0] + found[4]) for found in offers]
+		# **Refused is the window, and another may stand at its address.** A
+		# clearing `vmovss` placed alone was dropped with the longer window
+		# that began at it and could not carry it. Finding 419.
+		stand = {(site, window) for site, window, *_rest in out[0]}
 		candidates = [candidate for candidate in candidates
-		              if candidate[0] not in out[4]
+		              if (candidate[0] not in out[4]
+		                  or (candidate[0], candidate[4]) in stand)
 		              and not inside_spans(spans, candidate[0])] + offers
 		first = Counter(), {}
 		out = place_once(candidates, stub_base, spill_base, first[0],
