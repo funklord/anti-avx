@@ -23,8 +23,7 @@ its own.
 
 All of it is done twice, as a user's program would be and with
 `--whole=first`, which sends every form to `whole.py`, the lowering that
-otherwise sees only what nothing cheaper took. The single-precision FMAs are
-then done both ways again under `--fma=exact`, on numbers that round.
+otherwise sees only what nothing cheaper took. The FMAs are then done both ways again under `--fma=exact`, on numbers that round.
 
 Termination: one pass over a fixed table in each program, under a timeout,
 four programs at a time.
@@ -468,8 +467,9 @@ def digests(command, env=None):
 def main(argv):
 	directory = Path(argv[0])
 	table = list(forms())
-	# The single-precision FMAs again, on numbers two roundings get wrong.
-	fused = [(text, SINGLE) for text, kind in table if kind == EXACT_SINGLES]
+	# The FMAs again, on numbers two roundings get wrong.
+	fused = [(text, SINGLE if kind == EXACT_SINGLES else DOUBLE)
+	         for text, kind in table if kind in (EXACT_SINGLES, EXACT_DOUBLES)]
 	pieces = [table[at:at + PIECE] for at in range(0, len(table), PIECE)]
 	fused_pieces = [fused[at:at + PIECE] for at in range(0, len(fused), PIECE)]
 	listing = "--list" in argv

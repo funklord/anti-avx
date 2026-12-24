@@ -112,9 +112,8 @@ image.
 
 **What it does not do.** FMA becomes a multiply and an add, which rounds
 twice where the hardware rounds once (421 sites in Starfield). `--fma=exact`
-rounds single-precision FMA once, bit for bit as the hardware does -- 396
-of Starfield's 421, scalar and packed alike -- at the price of a call per
-element; double-precision FMA still rounds twice. A Steam executable has to be unpacked with Steamless
+rounds each once, single and double precision, bit for bit as the hardware
+does, at the price of a call per element. A Steam executable has to be unpacked with Steamless
 first, because its DRM section disassembles as code that is not there.
 Only `.text` is rewritten; AVX code in another executable section, which
 no game measured has, is named in a warning.
@@ -235,7 +234,7 @@ That is the whole of it for a user. It needs Python 3 and binutils, refuses
 an image still wrapped in Steam's DRM with a pointer to Steamless, strips a
 copy of one that carries a symbol table, makes the listing, rewrites, and
 runs the verifier, keeping the output only if it passes. `--keep-work`
-keeps the listing and the logs. `--fma=exact` makes a single-precision FMA
+keeps the listing and the logs. `--fma=exact` makes an FMA
 round once, as the hardware does, where the default multiply and add rounds
 twice; it matters where results must be reproducible to the last bit, such
 as deterministic physics or a lockstep replay.

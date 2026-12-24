@@ -480,14 +480,16 @@ FMA_ONE_HELPER = frozenset(f for f in
                             for op in ("madd", "msub", "maddsub")
                             for order in ("132", "213", "231")
                             for width in ("ps", "pd")))
-FMA_SPAN_FORMS = frozenset(f"vf{negated}{operation}{order}{width}"
-                           for negated, operation in (("", "madd"),
-                                                      ("", "msub"),
-                                                      ("", "maddsub"),
-                                                      ("", "msubadd"),
-                                                      ("n", "madd"))
-                           for order in ("132", "213", "231")
-                           for width in ("ps", "pd"))
+FMA_FORMS_256 = frozenset(f"vf{negated}{operation}{order}{width}"
+                          for negated, operation in (("", "madd"),
+                                                     ("", "msub"),
+                                                     ("", "maddsub"),
+                                                     ("", "msubadd"),
+                                                     ("n", "madd"))
+                          for order in ("132", "213", "231")
+                          for width in ("ps", "pd"))
+# What a span lowers of them: see `fma_exact`.
+FMA_SPAN_FORMS = FMA_FORMS_256
 
 # The two shapes a span can emit one for: the second source in memory,
 # and all three operands in registers. They differ only in where the
@@ -550,6 +552,8 @@ def lower_fma(vex, tail, mnemonic, scratch, address=0, encoding=b"", at=0,
 	if match is None or vex["L"] or scratch is None:
 		return None
 	negated, operation, order, kind = match.groups()
+	if FMA_EXACT and kind in ("sd", "pd"):
+		return None		# `whole` has the helper that rounds it once
 	if FMA_EXACT and kind in FMA_EXACT_KINDS \
 			and operation in FMA_EXACT_KINDS[kind]:
 		return lower_fma_exact(vex, tail, negated, operation, order,
@@ -750,9 +754,10 @@ def lower_fma(vex, tail, mnemonic, scratch, address=0, encoding=b"", at=0,
 # from the SSE instructions instead. A packed single is the scalar
 # helper once per lane, the lane's result inserted into the destination
 # where no later lane reads it; a 256-bit one in a span does the same for
-# its upper half between slots (`fma_span_exact`). Double precision keeps
-# the default lowering, since a double has no wider type to round to odd
-# through. `apply` says how many of each it left.
+# its upper half between slots (`fma_span_exact`). A double has no wider
+# type to round to odd through, so it is done in integers, by helpers that
+# `whole` calls, and there in every rounding mode: `whole.double_helper`.
+# Finding 417.
 FMA_EXACT = False
 
 # Which FMA forms `--fma=exact` lowers, by element kind.
@@ -764,6 +769,15 @@ FMA_EXACT_OPS = ("madd", "msub", "nmadd", "nmsub")
 
 # Five saved registers of sixteen bytes.
 FMA_HELPER_FRAME = 0x50
+
+
+def fma_exact(on):
+	"""Round an FMA once, or twice. No span takes a double that is to be
+	rounded once: its helper is called from `whole`'s frame."""
+	global FMA_EXACT, FMA_SPAN_FORMS
+	FMA_EXACT = on
+	FMA_SPAN_FORMS = frozenset(form for form in FMA_FORMS_256
+	                           if not on or form.endswith("ps"))
 
 
 def encode_rsp(prefix, opcode, reg, displacement):
@@ -875,6 +889,10 @@ def fma_helpers():
 				code = fma_helper(register, operation)
 				where[(register, operation)] = (len(blob), len(code))
 				blob += code
+		for operation in FMA_EXACT_OPS:
+			code = whole.double_helper(operation, FMA_HELPER_FRAME)
+			where[(0, "d" + operation)] = (len(blob), len(code))
+			blob += code
 		_FMA_HELPERS = (bytes(blob), where)
 	return _FMA_HELPERS
 
@@ -19388,7 +19406,7 @@ def main(argv):
 	global REGION_PLACE, FALLBACK_RULE, SHADOW_REGS_RULE, TEB_SCRATCH
 	global WHOLE_RULE
 	global INDEX_CONST, WRITER_CLEARS, HAMMOCK_RULE, SWITCH_GUARD
-	global LEAF_ENTRIES, STALE_REPAIR, FMA_EXACT, TLS_SYNTH
+	global LEAF_ENTRIES, STALE_REPAIR, TLS_SYNTH
 	argv = list(argv)
 	for i, item in enumerate(argv):
 		if item.startswith("--fma="):
@@ -19397,7 +19415,7 @@ def main(argv):
 				print(f"detour.py: --fma wants fast or exact, "
 				      f"not {want!r}", file=sys.stderr)
 				return 2
-			FMA_EXACT = want == "exact"
+			fma_exact(want == "exact")
 			del argv[i]
 			break
 	for i, item in enumerate(argv):
@@ -22457,18 +22475,12 @@ def apply_all(binary, listing, output):
 		for (cap, way), count in sorted(
 				UNIT_RUNG.items(), key=lambda kv: (-kv[1], kv[0])):
 			print(f"apply:   {cap:>3} member(s) {way:<8} {count:>8,}")
-	# What `--fma=exact` covers and what it leaves rounding twice, since
-	# the option's name claims more than its reach. See `FMA_EXACT`.
+	# How many a program has decides whether `--fma=exact` is worth trying.
 	forms = Counter()
 	for row in instructions:
 		match = FMA_PATTERN.match(row[2] or "")
 		if match:
-			kind = match.group(4)
-			wide = "%ymm" in (row[3] or "")
-			forms["exact" if FMA_EXACT and kind in FMA_EXACT_KINDS
-			      and match.group(2) in FMA_EXACT_KINDS[kind]
-			      and (not wide or row[2] in FMA_SPAN_FORMS)
-			      else "two roundings"] += 1
+			forms["exact" if FMA_EXACT else "two roundings"] += 1
 	if forms:
 		print(f"apply: FMA {forms['exact']:,} rounded once, "
 		      f"{forms['two roundings']:,} as a multiply and an add "

@@ -14190,6 +14190,25 @@ number that is easy to compute is not thereby the number the claim needs.
 **`make check` was green throughout.** Nothing in the suite exercises a borrowing run with a
 clashing passenger, which is why the fixture had to come from outside it.
 
+### Finding 417 -- a double FMA rounded once
+
+**`--fma=exact` left double precision rounding twice**, since the way it does a single, through
+a wider type, has no wider type to go through. What that costs is not a last digit where a
+program asks for `fma(a, b, -a*b)`, the error of a product: two roundings answer zero, always.
+
+**So it is done in integers** (`whole.double_helper`): a 106-bit product, the addend lined up
+with it, one sticky bit for what falls off, and the top 63 bits converted by `cvtsi2sd`, which
+is the one rounding and takes MXCSR's direction. The CPU scales a subnormal operand and the
+result, so DAZ and FTZ mean what they mean to an FMA. Four helpers of 1,160 bytes, only in an
+image rewritten with the option, reached from `whole`; no span or single site takes a double.
+
+Rejected: Dekker's product and Boldo and Melquiond's sums in doubles, which are shorter and
+need a second path wherever a partial product over- or underflows.
+
+`check-fma`: eight million inputs over the four rounding modes, none off glibc's `fma`, where a
+product and a sum are off in three of ten. `check-forms`: the 672 forms of FMA agree
+with qemu, both ways.
+
 ### Finding 416 -- neighbours done on values in memory share what they save
 
 **ggml's q4_0 `mul_mat` spent its time putting registers back.** Ten instructions in a row went

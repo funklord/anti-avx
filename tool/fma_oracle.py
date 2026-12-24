@@ -21,6 +21,11 @@ The control is the default lowering, `mulss` and `addss`, which must be
 seen to disagree -- otherwise the inputs cannot tell one rounding from two
 and every agreement above is unearned.
 
+**The double-precision helpers are called on their own**, natively, and held
+to glibc's `fma` in all four rounding modes, on numbers that cancel,
+overflow and go subnormal. What calls them is `check-forms`' business. The
+control there is the product and sum of two instructions.
+
 Usage:  fma_oracle.py [build directory]
 """
 
@@ -259,6 +264,148 @@ int main(void)
 """
 
 
+DOUBLES = r"""
+#include <fenv.h>
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+extern char helper_0[], helper_1[], helper_2[], helper_3[];
+
+static uint64_t state = 88172645463325252ull;
+static uint64_t next(void)
+{
+	state ^= state << 13;
+	state ^= state >> 7;
+	state ^= state << 17;
+	return state;
+}
+
+static double number(uint64_t bits)
+{
+	double value;
+	memcpy(&value, &bits, 8);
+	return value;
+}
+
+static uint64_t bits_of(double value)
+{
+	uint64_t bits;
+	memcpy(&bits, &value, 8);
+	return bits;
+}
+
+static int disturbed;
+static uint64_t call(char *helper, uint64_t a, uint64_t b, uint64_t c)
+{
+	uint64_t out;
+	register uint64_t r9 asm("r9") = 0x1111, r10 asm("r10") = 0x2222;
+	register uint64_t r11 asm("r11") = 0x3333;
+	asm volatile("call *%[helper]"
+	             : "=a"(out), "+c"(b), "+d"(c), "+r"(r9), "+r"(r10), "+r"(r11)
+	             : "a"(a), [helper] "b"(helper)
+	             : "r8", "xmm0", "xmm1", "cc", "memory");
+	disturbed |= r9 != 0x1111 || r10 != 0x2222 || r11 != 0x3333;
+	return out;
+}
+
+/* A random significand under an exponent from a few ranges: near one, close
+ * to the smallest, where products are subnormal, where they overflow. */
+static uint64_t pick(void)
+{
+	static const double special[] = {0, -0.0, 1, -1, 0x1p-1074, -0x1p-1074,
+		0x1p-1022, 0x1.fffffffffffffp1023, INFINITY, -INFINITY, 3, 0.5,
+		0x1.0000000000001p0, 0x1.fffffffffffffp-1, 0x0.fffffffffffffp-1022};
+	static const int low[] = {1015, 1, 490, 1500}, span[] = {16, 60, 60, 70};
+	int kind = next() & 15;
+	uint64_t r = next();
+	if (kind == 0)
+		return bits_of(special[r % 15]);
+	if (kind == 1 && (r & 7) == 0)		/* a NaN */
+		return next() | 0x7ff0000000000001ull;
+	if (kind == 2)
+		return r & ~((1ull << next() % 52) - 1);
+	if (kind > 11)
+		return r;
+	kind &= 3;
+	return (r & 0x800fffffffffffffull)
+		| (uint64_t)(low[kind] + next() % span[kind]) << 52;
+}
+
+int main(void)
+{
+	static const int modes[] = {FE_TONEAREST, FE_DOWNWARD, FE_UPWARD,
+		FE_TOWARDZERO};
+	char *helpers[] = {helper_0, helper_1, helper_2, helper_3};
+	long wrong = 0, twice = 0, subnormal = 0;
+	for (long i = 0; i < 4 * VECTORS; i++) {
+		int operation = i & 3, mode = modes[i * 4 / (4 * VECTORS)];
+		uint64_t a = pick(), b = pick(), c = pick(), want;
+		double product = number(a) * number(b);
+		if ((i & 12) == 0 && isfinite(product)) {	/* nearly cancels */
+			int same = operation == 0 || operation == 3;
+			c = bits_of(same ? -product : product) + next() % 5 - 2;
+		}
+		uint64_t of[3] = {a, b, c};
+		int nan = 0;
+		while (nan < 3 && !isnan(number(of[nan])))
+			nan++;
+		fesetround(mode);
+		if (nan < 3) {
+			want = of[nan] | 1ull << 51;
+		} else {
+			volatile double x = number(a), y = number(b), z = number(c);
+			if (operation > 1)
+				x = -x;
+			if (operation & 1)
+				z = -z;
+			volatile double fused = fma(x, y, z), naive = x * y;
+			naive += z;
+			want = isnan(fused) ? 0xfff8000000000000ull : bits_of(fused);
+			twice += !isnan(fused) && bits_of(naive) != want;
+			subnormal += fused != 0 && fabs(fused) < 0x1p-1022;
+		}
+		wrong += call(helpers[operation], a, b, c) != want;
+		fesetround(FE_TONEAREST);
+	}
+	printf("%ld %d %ld %ld\n", wrong, disturbed, twice, subnormal);
+	return 0;
+}
+"""
+
+
+def check_doubles():
+	"""`whole.double_helper`, each operation, against glibc. True if right."""
+	WORK.mkdir(parents=True, exist_ok=True)
+	lines = [".text"]
+	for i, operation in enumerate(detour.FMA_EXACT_OPS):
+		code = detour.whole.double_helper(operation, detour.FMA_HELPER_FRAME)
+		lines += [f".globl helper_{i}", f"helper_{i}:",
+		          "\t.byte " + ", ".join(map(str, code))]
+	lines.append('.section .note.GNU-stack,"",@progbits')
+	(WORK / "double.s").write_text("\n".join(lines) + "\n")
+	(WORK / "doubles.c").write_text(DOUBLES)
+	binary = WORK / "doubles"
+	subprocess.run(["gcc", "-O1", "-frounding-math", "-ffp-contract=off",
+	                f"-DVECTORS={VECTORS}L", "-o", str(binary),
+	                str(WORK / "doubles.c"), str(WORK / "double.s"), "-lm"],
+	               check=True, timeout=TIMEOUT)
+	done = subprocess.run([str(binary)], capture_output=True, text=True,
+	                      timeout=TIMEOUT)
+	fields = [int(field) for field in done.stdout.split()]
+	if done.returncode or len(fields) != 4:
+		print(f"fma_oracle: FAILED -- the doubles exited {done.returncode}",
+		      file=sys.stderr)
+		return False
+	wrong, disturbed, twice, subnormal = fields
+	print(f"   {4 * VECTORS:,} inputs, {subnormal:,} subnormal results: "
+	      f"{wrong:,} off fma, "
+	      f"{'a register disturbed' if disturbed else 'no register disturbed'}"
+	      f"; {twice:,} off with two roundings")
+	return not wrong and not disturbed and twice > 0 and subnormal > 0
+
+
 def build(where, body, case):
 	"""Assemble and link one side. The binary's path."""
 	_text, scratch, d, a, b, c, negate_p, negate_c = case
@@ -357,6 +504,12 @@ def main():
 	if not caught:
 		print("fma_oracle: FAILED -- the inputs cannot tell one rounding "
 		      "from two, so the agreements above are unearned",
+		      file=sys.stderr)
+		problems += 1
+
+	print("== double precision: the helpers alone, in every rounding mode ==")
+	if not check_doubles():
+		print("fma_oracle: FAILED -- a double is not rounded once",
 		      file=sys.stderr)
 		problems += 1
 

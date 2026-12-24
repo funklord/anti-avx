@@ -30,11 +30,11 @@ import struct
 import scalar
 from scalar import JAE, JC, JMP, JNZ, JZ, RAX, RCX, RDX, RSP, Memory
 
-R8, R9, BLOCK = 8, 9, 10
+R8, R9, BLOCK, R11 = 8, 9, 10, 11
 # The frame: four 32-byte values, three vector saves, the general ones.
 A, B, C, D, VECTORS, GENERALS, FLAGS, FRAME = 0, 32, 64, 96, 128, 176, 224, 232
 SAVED = (RAX, RCX, RDX, R8, R9, BLOCK)
-JGE, JA, JBE = 0x7D, 0x77, 0x76
+JGE, JLE, JG, JA, JBE, JS, JNS = 0x7D, 0x7E, 0x7F, 0x77, 0x76, 0x78, 0x79
 OPEN_LENGTH = 8			# the `lea disp32` that opens the frame
 
 
@@ -639,6 +639,306 @@ def fuse(code, site, negated, kind, first, second, addend):
 		code.vector(b"\x11", 0, frame(D + 4 * i), prefix=b"\xf3")
 
 
+def fuse_double(code, site, negated, kind, first, second, addend):
+	"""A double-precision FMA through `double_helper`, rounded once."""
+	half(code, C, D)
+	half(code, C + 16, D + 16)
+	code.touched |= {RAX, RCX, RDX, R8}
+	code.vectors |= {0, 1}
+	for i in each(site, 8) if site.mnemonic.endswith("pd") else (0,):
+		for place, register in ((first, RAX), (second, RCX), (addend, RDX)):
+			code.move(frame(place + 8 * i), register)
+		step = kind
+		if kind in ("maddsub", "msubadd"):
+			step = "msub" if (i % 2 == 0) == (kind == "maddsub") else "madd"
+		code.out += code.fused("d" + negated + step, code.at + len(code.out))
+		code.store(RAX, frame(D + 8 * i))
+
+
+def double_helper(operation, frame_size):
+	"""rax * rcx + rdx, doubles, to rax, rounded once: bytes of a function.
+
+	Uses rcx, rdx, r8, xmm0, xmm1 and the flags, and nothing else it does
+	not put back. `operation` says which signs are changed.
+
+	**In integers, because no format here is wide enough to hold the
+	product.** The two significands make 106 bits, the addend is lined up
+	with them, and what falls off the end is kept as one sticky bit. The
+	sum's top 63 bits are converted to a double, which is the one rounding,
+	and in whatever direction MXCSR asks for; scaling it is exact. A result
+	too small for that is first shifted until its last place is a
+	double's, under a bit that is taken off again. A subnormal operand is
+	scaled by the CPU, so that DAZ makes it zero here too, as the last
+	multiply gives FTZ its due.
+	"""
+	code = Value(0)
+	kept, values, sign, apart = (8, 16, 24), (32, 40, 48), 56, 64
+
+	def local(at):
+		return Memory(RSP, None, 0, at)
+
+	def sse(opcode, register, rm, prefix=b"\xf2", width=32):
+		code.op(b"\x0f" + opcode, register, rm, width, prefix=prefix)
+
+	def to_vector(source, register):
+		sse(b"\x6e", register, source, b"\x66", 64)		# movq
+
+	def wide(value, register):
+		code.out += bytes((0x49 if register > 7 else 0x48,
+		                   0xB8 | register & 7)) + struct.pack("<Q", value)
+
+	def bit(extension, number, rm):
+		"""5 sets a bit, 6 clears it, 7 changes it."""
+		code.op(b"\x0f\xba", extension, rm, 64, bytes((number,)))
+
+	def add(value, register):
+		code.op(b"\x81", 0, register, 32, struct.pack("<i", value))
+
+	def shift(extension, register, by):
+		code.op(b"\xc1", extension, register, 64, bytes((by,)))
+	left, right = 4, 5
+
+	def sticky_right(low, high, spare):
+		"""Down by cl, 1 to 63, what falls off kept in the last bit."""
+		code.move(low, spare)
+		code.unary(3, RCX, 32)
+		code.shift(left, spare, 64)
+		code.unary(3, RCX, 32)
+		if high is not None:
+			code.op(b"\x0f\xad", high, low)			# shrd
+			code.shift(right, high, 64)
+		else:
+			code.shift(right, low, 64)
+		code.alu(0x85, spare, spare, 64)
+		clean = code.branch(JZ)
+		code.constant(1, 1, low, 64)
+		code.land(clean)
+
+	code.out += b"\x48\x8d\x64\x24" + struct.pack("<b", -frame_size)
+	for at, register in zip(kept, (R9, BLOCK, R11)):
+		code.store(register, local(at))
+	# The first operand that is a NaN is the answer, made quiet.
+	wide(0xFFE0000000000000, R9)
+	ends = []
+	for register in (RAX, RCX, RDX):
+		code.op(b"\x8d", R8, Memory(register, register, 0, 0))	# twice it
+		code.alu(0x39, R9, R8, 64)
+		number = code.branch(JBE)
+		code.move(register, RAX)
+		bit(5, 51, RAX)
+		ends.append(code.branch(JMP))
+		code.land(number)
+	if operation.startswith("n"):
+		bit(7, 63, RAX)
+	if operation.endswith("msub"):
+		bit(7, 63, RDX)
+	for at, register in zip(values, (RAX, RCX, RDX)):
+		code.store(register, local(at))
+	# A product that is nothing or infinite is exact, and so is the sum.
+	plain = []
+	for register in (RAX, RCX):
+		code.op(b"\x8d", R8, Memory(register, register, 0, 0))
+		code.alu(0x85, R8, R8, 64)
+		plain.append(code.branch(JZ))
+		code.alu(0x39, R9, R8, 64)
+		plain.append(code.branch(JZ))
+	code.move(RAX, R11)
+	code.alu(0x31, RCX, R11, 64)
+	code.store(R11, local(sign))
+	code.alu(0x31, RDX, R11, 64)
+	code.store(R11, local(apart))
+
+	def take_apart(register, exponent):
+		"""The significand, its top bit at 53, and the exponent. Gives the
+		branch taken where DAZ made it zero."""
+		def field():
+			code.move(register, exponent)
+			shift(right, exponent, 52)
+			code.op(b"\x81", 4, exponent, 32, struct.pack("<i", 0x7FF))
+		field()
+		usual = code.branch(JNZ)
+		to_vector(register, 0)
+		wide((1023 + 63) << 52, R11)
+		to_vector(R11, 1)
+		sse(b"\x59", 0, 1)					# mulsd
+		sse(b"\x7e", 0, register, b"\x66", 64)		# movq
+		field()
+		nothing = code.branch(JZ)
+		add(-63, exponent)
+		code.land(usual)
+		shift(left, register, 12)
+		code.out += b"\xf9"					# stc
+		code.op(b"\xd1", 3, register)				# rcr
+		shift(right, register, 10)
+		return nothing
+	plain.append(take_apart(RAX, R8))
+	plain.append(take_apart(RCX, BLOCK))
+	code.alu(0x01, BLOCK, R8, 32)
+	# An addend of nothing leaves the product, which the CPU rounds once
+	# and whose sign it keeps; an infinite one is the answer.
+	code.op(b"\x8d", BLOCK, Memory(RDX, RDX, 0, 0))
+	code.alu(0x85, BLOCK, BLOCK, 64)
+	product = [code.branch(JZ)]
+	code.alu(0x39, R9, BLOCK, 64)
+	finite = code.branch(JNZ)
+	code.move(RDX, RAX)
+	ends.append(code.branch(JMP))
+	code.land(finite)
+	product.append(take_apart(RDX, R9))
+	code.move(RDX, BLOCK)
+	code.unary(4, RCX, 64)						# rdx:rax
+	# r8 is what the product's last bit is worth, rcx how much further up
+	# the addend's is.
+	add(-2 * 1076, R8)
+	code.move(R9, RCX, 32)
+	add(-1076, RCX)
+	code.alu(0x29, R8, RCX, 32)
+	code.alu(0x31, R9, R9, 32)
+	code.alu(0x85, RCX, RCX, 32)
+	below = code.branch(JLE)
+	code.constant(7, 64, RCX, 32)
+	far = code.branch(JAE)
+	code.op(b"\x0f\xa5", BLOCK, R9)					# shld
+	code.shift(left, BLOCK, 64)
+	lined = [code.branch(JMP)]
+	code.land(far)
+	code.alu(0x01, RCX, R8, 32)
+	add(-64, R8)
+	code.move(BLOCK, R9)
+	code.alu(0x31, BLOCK, BLOCK, 32)
+	add(-64, RCX)
+	lined.append(code.branch(JZ))
+	code.constant(7, 64, RCX, 32)
+	some = code.branch(JC)
+	code.alu(0x31, RDX, RDX, 32)
+	code.load_constant(1, RAX)
+	lined.append(code.branch(JMP))
+	code.land(some)
+	sticky_right(RAX, RDX, R11)
+	lined.append(code.branch(JMP))
+	code.land(below)
+	lined.append(code.branch(JZ))
+	code.unary(3, RCX, 32)
+	code.constant(7, 64, RCX, 32)
+	some = code.branch(JC)
+	code.load_constant(1, BLOCK)
+	lined.append(code.branch(JMP))
+	code.land(some)
+	sticky_right(BLOCK, None, R11)
+	code.land(*lined)
+	# The sum, or the difference and whose sign it has.
+	code.op(b"\x83", 7, local(apart), 64, b"\0")
+	differ = code.branch(JS)
+	code.alu(0x01, BLOCK, RAX, 64)
+	code.alu(0x11, R9, RDX, 64)					# adc
+	summed = [code.branch(JMP)]
+	code.land(differ)
+	code.alu(0x29, BLOCK, RAX, 64)
+	code.alu(0x19, R9, RDX, 64)					# sbb
+	summed.append(code.branch(JNS))
+	code.unary(3, RAX, 64)
+	code.constant(2, 0, RDX, 64)					# adc $0
+	code.unary(3, RDX, 64)
+	bit(7, 63, local(sign))
+	code.land(*summed)
+	# Its top bit to bit 62 of rdx.
+	code.alu(0x85, RDX, RDX, 64)
+	low = code.branch(JZ)
+	add(64, R8)
+	code.op(b"\x0f\xbd", RCX, RDX)					# bsr
+	code.unary(3, RCX, 32)
+	add(62, RCX)
+	code.op(b"\x0f\xa5", RAX, RDX)
+	code.shift(left, RAX, 64)
+	code.alu(0x85, RAX, RAX, 64)
+	clean = code.branch(JZ)
+	code.constant(1, 1, RDX, 64)
+	code.land(clean)
+	ready = [code.branch(JMP)]
+	code.land(low)
+	code.move(RAX, RDX)
+	code.op(b"\x0f\xbd", RCX, RAX)
+	plain.append(code.branch(JZ))			# they cancel exactly
+	code.unary(3, RCX, 32)
+	add(62, RCX)
+	full = code.branch(JS)
+	code.shift(left, RDX, 64)
+	ready.append(code.branch(JMP))
+	code.land(full)
+	code.op(b"\xd1", 5, RDX)						# shr
+	even = code.branch(JAE)
+	code.constant(1, 1, RDX, 64)
+	code.land(even, *ready)
+	code.alu(0x29, RCX, R8, 32)
+
+	def signed_double():
+		"""rdx, with the sign, to xmm0."""
+		code.op(b"\x83", 7, local(sign), 64, b"\0")
+		positive = code.branch(JNS)
+		code.unary(3, RDX, 64)
+		code.land(positive)
+		sse(b"\x2a", 0, RDX, width=64)			# cvtsi2sd
+
+	def scale(register):
+		"""xmm0 by two to what `register` says, which it uses up."""
+		add(1023, register)
+		shift(left, register, 52)
+		to_vector(register, 1)
+		sse(b"\x59", 0, 1)
+	code.load_constant(-1084 & 0xFFFFFFFF, RCX)
+	code.alu(0x29, R8, RCX, 32)
+	small = code.branch(JG)
+	signed_double()
+	code.op(b"\x63", RCX, R8)					# movslq
+	code.op(b"\xd1", 7, RCX)						# sar
+	code.alu(0x29, RCX, R8, 32)
+	scale(RCX)
+	scale(R8)
+	out = [code.branch(JMP)]
+	code.land(small)
+	code.constant(7, 64, RCX, 32)
+	some = code.branch(JC)
+	code.load_constant(1, RDX)
+	gone = code.branch(JMP)
+	code.land(some)
+	sticky_right(RDX, None, R11)
+	code.land(gone)
+	bit(5, 62, RDX)
+	signed_double()
+	wide(1 << 63, RAX)
+	code.op(b"\x23", RAX, local(sign))				# and
+	to_vector(RAX, 1)
+	wide((1023 + 62) << 52, RCX)
+	code.alu(0x09, RAX, RCX, 64)
+	to_vector(RCX, 1)
+	sse(b"\x5c", 0, 1)						# subsd
+	# What is left may be zero, whose sign is the rounding mode's.
+	sse(b"\x7e", 0, RCX, b"\x66", 64)
+	bit(6, 63, RCX)
+	code.alu(0x09, RAX, RCX, 64)
+	to_vector(RCX, 0)
+	for _half in range(2):
+		code.load_constant(-542 & 0xFFFFFFFF, RCX)
+		scale(RCX)
+	out.append(code.branch(JMP))
+	code.land(*product)
+	sse(b"\x10", 0, local(values[0]))				# movsd
+	sse(b"\x59", 0, local(values[1]))
+	out.append(code.branch(JMP))
+	code.land(*plain)
+	sse(b"\x10", 0, local(values[0]))
+	sse(b"\x59", 0, local(values[1]))
+	sse(b"\x58", 0, local(values[2]))				# addsd
+	code.land(*out)
+	sse(b"\x7e", 0, RAX, b"\x66", 64)
+	code.land(*ends)
+	for at, register in zip(kept, (R9, BLOCK, R11)):
+		code.move(local(at), register)
+	code.out += b"\x48\x8d\x64\x24" + struct.pack("<b", frame_size) \
+		+ b"\xc3"
+	return bytes(code.out)
+
+
 def multiply_add(code, site):
 	"""The FMA family: a multiply and an add, or one rounding where asked.
 
@@ -650,8 +950,9 @@ def multiply_add(code, site):
 	prefix = {"ps": b"", "pd": b"\x66", "ss": b"\xf3", "sd": b"\xf2"}[form]
 	first, second, addend = {"132": (C, B, A), "213": (A, C, B),
 	                         "231": (A, B, C)}[order]
-	if code.fused is not None and not double:
-		fuse(code, site, negated, kind, first, second, addend)
+	if code.fused is not None:
+		(fuse_double if double else fuse)(
+			code, site, negated, kind, first, second, addend)
 		return
 	for at in each(site, 16):
 		code.load(0, frame(first + 16 * at))
@@ -894,7 +1195,8 @@ def lower_run(code, run, stand_up, slot_at):
 		return False
 	tests = any(mnemonic in TESTS for _v, _e, mnemonic, *_rest in run)
 	flags = tests or any(site[4] for site in run) and any(
-		one is not None and writes_flags(one, site)
+		one is not None and (writes_flags(one, site) or (
+			code.fused is not None and one is multiply_add))
 		for one, site in zip(operations, run))
 	started = len(code.out)
 	general, vectors = SAVED, range(3)
@@ -1057,8 +1359,7 @@ QUIET = LENDS - {take_signs} | {multiply_add, widen, permute_quads,
 def lends_whole(code, operation, site):
 	return operation in LENDS \
 		or (operation is permute_in_lane and site.immediate is not None) \
-		or (operation is multiply_add and (
-			code.fused is None or site.mnemonic.endswith("d")))
+		or (operation is multiply_add and code.fused is None)
 
 
 def writes_flags(operation, site):
