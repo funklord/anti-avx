@@ -14212,6 +14212,10 @@ an unread one. So that far off, both have to name the table: `movslq 0xfd9b8(%rd
 and `lea 0xfd9b8(%r9,%rdi,1),%r9`. `rav1e.dll` has none unread now, and five other images
 read the tables they did.
 
+**A rewrite that is told to stop removes its working files.** SIGTERM, which is how `timeout`
+ends one, skipped Python's cleaning up: 41 folders with copies of images, 508 MB, stood in
+`/tmp` after eleven days. Eight runs killed on purpose left eight folders and leave none.
+
 ### Finding 428 -- a table that says nothing is still a table
 
 Seed 30762 was refused: "a call another handler state holds". gcc's table left out one call,

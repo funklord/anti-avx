@@ -57,6 +57,7 @@ Two details are easy to get wrong and both are fatal.
 import bisect
 import os
 import re
+import signal
 import struct
 import subprocess
 import sys
@@ -25679,4 +25680,6 @@ def alignment_hazard(code, address):
 
 
 if __name__ == "__main__":
+	# Told to stop, still remove the copy `grown_input` made.
+	signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
 	raise SystemExit(main(sys.argv[1:]))
