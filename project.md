@@ -14190,6 +14190,42 @@ number that is easy to compute is not thereby the number the claim needs.
 **`make check` was green throughout.** Nothing in the suite exercises a borrowing run with a
 clashing passenger, which is why the fixture had to come from outside it.
 
+### Finding 418 -- what a call brings back in ymm0
+
+**A returned `__m256` read as zeroes.** Finding 409's walk back from a 256-bit read, looking for
+what cleared the register's upper half, went over a call as if it did nothing. MSVC and clang
+return an `__m256` in ymm0, so where the caller had last written xmm0, passing a `float`, that
+write was taken for the source and the reader was given a constant zero. Found by a program
+written to have every way a value crosses a function, not by a gate: `verify` and the block
+oracle ask the same walk.
+
+**Ten reads in Starfield**, nine or more of them behind the maths library's `sincos`, which
+returns the sines and the cosines in the two halves. **An image built by the tool from `0cac66e`
+(2026-12-23, Finding 409) to 417 is wrong there**; the one of 2026-12-17 is older.
+
+**The walk enters the callee now** (`UpperFlow`): from its `ret`s back to its beginning, and on
+to before the call only where some way through writes none of the register. A function's
+beginning leads to its callers. What was missing beside it:
+
+| the value comes | before | now |
+|---|---|---|
+| back from a direct call | taken from before the call | from the callee |
+| to a `switch` case | the clearing write unseen, a stale slot read | through the table's jump |
+| into or out of a function by pointer | the same | every such way clears the slot |
+
+By pointer nothing says who calls whom, so where a 256-bit read of ymm0 to ymm5 may take its
+value so, each narrow write that may reach such a call, or a `ret` of a function whose address
+is taken, clears. Starfield has no such read, so it pays nothing; and 1,620 writers that cleared
+a slot because the walk could not see are 59.
+
+**More of those writers place.** `unit_ahead` takes a `ret` along, and `forward_hammock` closes
+on a call and on a transfer that is itself a target, a loop's head. Of 714 shapes, six short
+writers in seven surroundings before seventeen, 17 are refused, none wrong: a `jmp *%reg` where
+no register is free, and `vzeroupper; ret`, four bytes, with code and not padding behind it.
+Both read LEFT.
+
+`check-pe`: `ymmreturn`, `ymmpointer`, `switchzero`, wrong bytes before; `loopcall`, a site left.
+
 ### Finding 417 -- a double FMA rounded once
 
 **`--fma=exact` left double precision rounding twice**, since the way it does a single, through

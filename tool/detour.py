@@ -9660,6 +9660,15 @@ PARTLY_ZEROED = {}
 # Finding 335.
 CLEARING_WRITERS = {}
 WRITER_CLEARS = True
+# **Where control goes that no direct branch names**, for `UpperFlow`. An
+# indirect jump through a switch table to what the table holds, and back;
+# the addresses a pointer may hold; and the import table's extent. Filled
+# by `analysis_context`. Finding 418.
+SWITCH_JUMPS = {}
+SWITCH_LANDINGS = {}
+TAKEN_TARGETS = set()
+IMPORT_SLOTS = [0, 0]
+VOLATILE_YMM = frozenset(f"%ymm{number}" for number in range(6))
 REPAIR_SUBSTITUTED = 0
 
 # Compares write flags and name their last operand like a destination.
@@ -9667,7 +9676,241 @@ NOT_A_WRITE = ("vcomiss", "vcomisd", "vucomiss", "vucomisd", "vptest",
                "vtestps", "vtestpd", "vpcmpistri", "vpcmpestri")
 
 
-def upper_writers(instructions, index, register, blocked, sources):
+class UpperFlow:
+	"""How an upper half travels through a program, over one listing.
+
+	**A call is entered.** An `__m256` comes back in ymm0, and a callee the
+	compiler can see leaves alone what it does not use, so what a register
+	holds after a call is decided by the callee where it writes the register
+	on its way to a `ret`, and by what ran before the call where some way
+	through it does not. Finding 418.
+	"""
+
+	def __init__(self, instructions, blocked, sources):
+		self.instructions = instructions
+		self.blocked = blocked
+		self.sources = sources
+		self.bodies = {}
+		self.passed = {}
+
+	def follows(self, position):
+		"""Whether the next row is what runs next, or can be."""
+		rows = self.instructions
+		return position + 1 < len(rows) \
+			and rows[position][0] + len(rows[position][1]) \
+			== rows[position + 1][0]
+
+	def callee(self, position):
+		"""The position a direct call or jump goes to, or None."""
+		target = scratch_finder.branch_target(
+			self.instructions[position][3] or "")
+		return None if target is None \
+			else address_position(self.instructions, target)
+
+	def onward(self, position):
+		"""(positions control can go to from here, whether that is all) --
+		over a call, and with no way out of a `ret`."""
+		address, _encoding, mnemonic, operands, _c = \
+			self.instructions[position]
+		fall = [position + 1] if self.follows(position) else []
+		if not mnemonic.startswith(CONTROL_PREFIXES) \
+				or mnemonic.startswith("call"):
+			return fall, True
+		if mnemonic.startswith(("j", "loop")):
+			if not mnemonic.startswith("jmp"):
+				ahead = self.callee(position)
+				return fall + ([] if ahead is None else [ahead]), \
+					ahead is not None
+			if (operands or "").startswith("*"):
+				landings = [address_position(self.instructions, target)
+				            for target in SWITCH_JUMPS.get(address, ())]
+				return [one for one in landings if one is not None], \
+					bool(landings)
+			ahead = self.callee(position)
+			return ([] if ahead is None else [ahead]), ahead is not None
+		return [], True		# `ret`, `int3`, `ud2`
+
+	def body(self, entry):
+		"""(the `ret`s a function can end at, whether it can end otherwise,
+		every position in it), by the position of its first instruction."""
+		if entry not in self.bodies:
+			returns, unknown, seen, work = [], False, {entry}, [entry]
+			while work:
+				position = work.pop()
+				if self.instructions[position][2].startswith("ret"):
+					returns.append(position)
+				ahead, all_of_them = self.onward(position)
+				unknown |= not all_of_them
+				work += [one for one in ahead if one not in seen]
+				seen.update(ahead)
+			self.bodies[entry] = returns, unknown, seen
+		return self.bodies[entry]
+
+	def passes(self, entry, register):
+		"""Whether some way through the function writes none of `register`.
+		A call on the way is taken to write nothing, which errs to yes."""
+		key = entry, register
+		if key not in self.passed:
+			seen, work, found = {entry}, [entry], False
+			while work and not found:
+				position = work.pop()
+				if self.write(position, register) is not None:
+					continue
+				found = self.instructions[position][2].startswith("ret")
+				ahead = self.onward(position)[0]
+				work += [one for one in ahead if one not in seen]
+				seen.update(ahead)
+			self.passed[key] = found
+		return self.passed[key]
+
+	def write(self, position, register):
+		"""What this instruction does to the register's upper half: True
+		where it clears it, False where it writes it some other way, None
+		where it leaves it."""
+		_address, encoding, mnemonic, operands, _c = \
+			self.instructions[position]
+		if mnemonic in UPPER_HALF_KILLERS:
+			return True
+		digits = register[len("%ymm"):]
+		if "mm" + digits not in (operands or ""):
+			return None
+		last = inplace.split_operands(operands)[-1]
+		if last not in ("%xmm" + digits, register) \
+				or mnemonic in NOT_A_WRITE:
+			return None
+		if inplace.decode_vex(encoding) is not None:
+			# `vextracti128` and the narrowing conversions are VEX.256 and
+			# write an xmm, which clears as well.
+			return last != register
+		if encoding[:1] == b"\x62":
+			return False
+		return None		# Legacy SSE leaves the upper half as it was.
+
+	def ways(self, position):
+		"""(the ways into `position` as `(position, inclusive)`, whether
+		something may arrive that is not among them)."""
+		found, address = [], self.instructions[position][0]
+		if position and self.follows(position - 1):
+			mnemonic = self.instructions[position - 1][2]
+			if not mnemonic.startswith(CONTROL_PREFIXES) \
+					or mnemonic.startswith("call") \
+					or conditional_branch(mnemonic) \
+					or mnemonic.startswith("loop"):
+				found.append((position - 1, True))
+		if address not in self.blocked:
+			return found, not found
+		# A jump writes nothing, and what is before it in the listing does
+		# run before it.
+		for origin in list((self.sources or {}).get(address, ())) \
+				+ SWITCH_LANDINGS.get(address, []):
+			where = address_position(self.instructions, origin)
+			if where is not None:
+				found.append((where, False))
+		return found, not found or address in TAKEN_TARGETS
+
+	def writers(self, starts, register, wants=None):
+		"""(narrow, others) for the ways in `starts`; see `upper_writers`.
+		A way is `(position, inclusive, inside)`, `inside` being true in a
+		function entered from its end: its beginning leads nowhere new, as
+		what is before the call has been queued with it."""
+		narrow, others = [], False
+		wants = set() if wants is None else wants
+		seen, work = set(starts), list(starts)
+
+		def queue(way):
+			if way not in seen:
+				seen.add(way)
+				work.append(way)
+
+		while work:
+			position, inclusive, inside = work.pop()
+			mnemonic, operands = self.instructions[position][2:4]
+			if inclusive and mnemonic.startswith("call"):
+				entry = None if (operands or "").startswith("*") \
+					else self.callee(position)
+				returns, unknown, _within = ((), True, ()) if entry is None \
+					else self.body(entry)
+				for one in returns:
+					queue((one, False, entry))
+				if unknown:
+					others = True
+					wants.add((register, "return"))
+				if entry is None or not self.passes(entry, register):
+					continue
+			elif inclusive:
+				done = self.write(position, register)
+				if done is not None:
+					if done:
+						narrow.append(position)
+					else:
+						others = True
+					continue
+			if position == inside:
+				continue
+			ways, unknown = self.ways(position)
+			if inside is not None:
+				# What is entered from elsewhere is not on the way from
+				# this function's beginning to its end.
+				within = self.bodies[inside][2]
+				ways = [way for way in ways if way[0] in within]
+			elif unknown:
+				others = True
+				wants.add((register, "entry"))
+			for way in ways:
+				queue((*way, inside))
+		return sorted(set(narrow)), others
+
+
+_FLOW = [None, None]
+
+
+def upper_flow(instructions, blocked, sources):
+	"""The one `UpperFlow` of a listing, which remembers what it worked out."""
+	if _FLOW[0] is not instructions:
+		_FLOW[:] = [instructions, UpperFlow(instructions, blocked, sources)]
+	return _FLOW[1]
+
+
+def imported_call(row):
+	"""Whether a call or jump goes through the import table: into a module
+	that is not rewritten, which neither takes nor returns a ymm here."""
+	target = row[4]
+	return isinstance(target, int) \
+		and IMPORT_SLOTS[0] <= target < IMPORT_SLOTS[1]
+
+
+def pointer_writers(flow, wants):
+	"""{writer: registers} for `wants`, a set of `(register, "entry" or
+	"return")`: what can have cleared the register on its way into a function
+	entered through a pointer, or back from one."""
+	found, done, wants = {}, set(), set(wants)
+	leaving, entered = [], []
+	rows = flow.instructions
+	if wants:
+		for position, row in enumerate(rows):
+			if row[2].startswith(("call", "jmp")) \
+					and (row[3] or "").startswith("*") \
+					and row[0] not in SWITCH_JUMPS and not imported_call(row):
+				leaving.append((position, False, None))
+		for address in TAKEN_TARGETS:
+			entry = address_position(rows, address)
+			if entry is not None:
+				entered += [(one, False, entry)
+				            for one in flow.body(entry)[0]]
+	while wants - done:
+		register, kind = one = min(wants - done)
+		done.add(one)
+		more = set()
+		narrow, _others = flow.writers(
+			leaving if kind == "entry" else entered, register, more)
+		wants |= more
+		for writer in narrow:
+			found.setdefault(rows[writer][0], set()).add(register)
+	return found
+
+
+def upper_writers(instructions, index, register, blocked, sources,
+                  wants=None):
 	"""(narrow, others): the positions whose write can have cleared the
 	upper half of `register` as it is read at `index`, and whether anything
 	else can have decided it.
@@ -9679,67 +9922,18 @@ def upper_writers(instructions, index, register, blocked, sources):
 	accumulator loop, `vpmaxsw` clamped the upper lanes against whatever
 	the slot held, and the search went another way. Finding 409.
 
-	**A call is walked through.** The upper halves are volatile, so a value
-	read after a call is one the compiler knows the callee leaves alone,
-	which gcc does for a callee in the same unit: it cleared ymm4, called,
-	and read ymm4. Where the callee does not leave it, nothing reads it.
+	`wants` gathers `(register, "return" or "entry")` where the value may
+	have come through a pointer: back from a function called through one, or
+	into one entered through one. Nothing says which, so `zeroed_uppers`
+	has every such way clear the slot.
 	"""
-	short = "%xmm" + register[len("%ymm"):]
-	narrow, others = [], False
-	seen, work = set(), []
-
-	def before(position):
-		"""Queue what can have run just before `position`."""
-		nonlocal others
-		if instructions[position][0] in blocked:
-			ways = predecessors_of(instructions, position, sources)
-			if ways is None:
-				others = True
-				return
-			for way, inclusive in ways:
-				if way not in seen:
-					seen.add(way)
-					# A jump writes nothing, and what is before it in the
-					# listing does run before it.
-					work.append((way, inclusive))
-			return
-		if position == 0:
-			others = True
-			return
-		mnemonic = instructions[position - 1][2]
-		if mnemonic.startswith(CONTROL_PREFIXES) \
-				and not mnemonic.startswith("call") \
-				and not conditional_branch(mnemonic):
-			return			# nothing falls through it
-		if position - 1 not in seen:
-			seen.add(position - 1)
-			work.append((position - 1, True))
-
-	before(index)
-	while work:
-		position, inclusive = work.pop()
-		_address, encoding, mnemonic, operands, _c = instructions[position]
-		if inclusive:
-			if mnemonic in UPPER_HALF_KILLERS:
-				narrow.append(position)
-				continue
-			fields = inplace.split_operands(operands or "")
-			if fields and fields[-1] in (short, register) \
-					and mnemonic not in NOT_A_WRITE:
-				if inplace.decode_vex(encoding) is not None:
-					# `vextracti128` and the narrowing conversions are
-					# VEX.256 and write an xmm, which clears as well.
-					if fields[-1] == short:
-						narrow.append(position)
-					else:
-						others = True
-					continue
-				if encoding[:1] == b"\x62":
-					others = True
-					continue
-				# Legacy SSE leaves the upper half as it was.
-		before(position)
-	return narrow, others
+	flow = upper_flow(instructions, blocked, sources)
+	ways, unknown = flow.ways(index)
+	narrow, others = flow.writers([(*way, None) for way in ways], register,
+	                              wants)
+	if unknown and wants is not None:
+		wants.add((register, "entry"))
+	return narrow, others or unknown
 
 
 def zeroed_uppers(instructions, blocked, sources):
@@ -9754,6 +9948,7 @@ def zeroed_uppers(instructions, blocked, sources):
 	shape, 11,076 of them through a zeroing idiom.
 	"""
 	zeroed, partly, writers = {}, {}, {}
+	wants, pointed = set(), []
 	for position, row in enumerate(instructions):
 		address, encoding, mnemonic, operands, _comment = row
 		if not operands:
@@ -9762,8 +9957,14 @@ def zeroed_uppers(instructions, blocked, sources):
 		if vex is None or not vex["L"]:
 			continue
 		for field in upper_half_sources(mnemonic, operands):
+			wanted = set()
 			narrow, others = upper_writers(instructions, position, field,
-			                               blocked, sources)
+			                               blocked, sources, wanted)
+			# Only the volatile registers carry an argument or a result. What
+			# reads another's upper half here saves whatever is in it.
+			if field in VOLATILE_YMM and wanted:
+				wants |= wanted
+				pointed.append((address, field))
 			if not narrow:
 				continue
 			if not others:
@@ -9772,6 +9973,12 @@ def zeroed_uppers(instructions, blocked, sources):
 			partly.setdefault(address, set()).add(field)
 			for one in narrow:
 				writers.setdefault(instructions[one][0], set()).add(field)
+	for writer, fields in pointer_writers(
+			upper_flow(instructions, blocked, sources), wants).items():
+		writers.setdefault(writer, set()).update(fields)
+		for address, field in pointed:
+			if field in fields:
+				partly.setdefault(address, set()).add(field)
 	return zeroed, partly, writers
 
 # **Why each dropped window was dropped**, keyed `(strategy, reason)`.
@@ -10053,7 +10260,7 @@ def unit_ahead(instructions, plain, index, blocked, sources, scope,
 			HAMMOCK_REFUSED["unit forward: " + plan] += 1
 			return None
 	elif at == address + len(encoding) \
-			and mnemonic.startswith(("j", "call")) \
+			and mnemonic.startswith(("j", "call", "ret")) \
 			and len(encoding) + len(moved) >= 5 \
 			and swallowable_transfer(moved, mnemonic, operands, comment, at):
 		ahead = [(at, moved, comment, operands, mnemonic, None, False)]
@@ -11142,7 +11349,11 @@ def predecessors_uncached(instructions, position, sources):
 	if before >= 0:
 		prior = instructions[before]
 		if prior[0] + len(prior[1]) == address:
+			# A call comes back here, and the walk that takes this way
+			# refuses there. Leaving the way out answered from the others.
+			# Finding 418.
 			if not prior[2].startswith(CONTROL_PREFIXES) \
+					or prior[2].startswith("call") \
 					or conditional_branch(prior[2]):
 				ways.append((before, True))
 	index_of = {row[0]: i for i, row in enumerate(instructions)} \
@@ -13575,6 +13786,11 @@ def switch_targets(instructions, binary, starts):
 	# {register: whether a table was found} for the latest offset joined to
 	# its base there.
 	landing = {}
+	# {register: [(address, targets)]}: the tables each was joined to.
+	aims = {}
+
+	def near(joins, address):
+		return [one for one in joins if address - one[0] <= OFFSET_NEAR]
 
 	def entries_of(table, origin, layout):
 		"""(targets, how many lead it without a hole) of an offset table.
@@ -13639,6 +13855,8 @@ def switch_targets(instructions, binary, starts):
 					named, lead = entries_of(*key)
 				elif seen[key]:
 					landing[into] = row[0], True
+					aims[into] = near(aims.get(into, ()), row[0]) + [
+						(row[0], reads[key])]
 					continue
 				else:
 					continue
@@ -13646,6 +13864,9 @@ def switch_targets(instructions, binary, starts):
 					continue
 				seen[key] = True
 				landing[into] = row[0], True
+				reads[key] = named
+				aims[into] = near(aims.get(into, ()), row[0]) + [
+					(row[0], named)]
 				found.update(named)
 				tables.add(key[0])
 				dispatches += 1
@@ -13661,6 +13882,8 @@ def switch_targets(instructions, binary, starts):
 	global SWITCH_MERGED
 	SWITCH_DATA.clear()
 	SWITCH_UNREAD.clear()
+	SWITCH_JUMPS.clear()
+	reads = {}		# {table key: targets}
 	SWITCH_MERGED = ([], [], 0)
 	for row in instructions:
 		window.append(row)
@@ -13682,6 +13905,10 @@ def switch_targets(instructions, binary, starts):
 				SWITCH_UNREAD.append(row[0])
 		if mnemonic != "jmp" or not operands.startswith("*%"):
 			continue
+		aimed = {target for _where, named in near(
+			aims.get(operands[2:], ()), row[0]) for target in named}
+		if aimed:
+			SWITCH_JUMPS.setdefault(row[0], set()).update(aimed)
 		offset = switch_dispatch(window)
 		# gcc's tables hold offsets from the table itself, signed; MSVC's
 		# hold RVAs. `origin` is what an entry is added to. Finding 382.
@@ -13724,6 +13951,7 @@ def switch_targets(instructions, binary, starts):
 		index_table(switch_index(window), len(entries))
 		if len(entries) >= 2:
 			found.update(entries)
+			SWITCH_JUMPS.setdefault(row[0], set()).update(entries)
 			tables.add(base + offset)
 	return found, len(tables), dispatches
 
@@ -13970,6 +14198,15 @@ def report_left(addresses, instructions):
 		      f"{shown}{', ...' if len(live) > 6 else ''}")
 
 
+def import_slots(binary):
+	"""[first, end) of the import address table, by the data directory."""
+	data = open(binary, "rb").read()
+	header = pe_image.headers(data)
+	rva, size = header.directory(12)
+	return [header.image_base + rva, header.image_base + rva + size] \
+		if rva else [0, 0]
+
+
 def analysis_context(binary, listing):
 	"""(instructions, plain, blocked, sources) -- the walk's shared inputs.
 
@@ -14012,7 +14249,7 @@ def analysis_context(binary, listing):
 	# answers "can anything reach this address"; `sources` answers "and from
 	# where", which is what tells a loop back edge from an arbitrary entry.
 	# See `zero_survives_loop`.
-	sources = {}
+	sources, taken = {}, set()
 	for i, (address, _e, mnemonic, operands, comment) in enumerate(instructions):
 		if mnemonic.startswith(("j", "call", "loop")) and operands:
 			first = operands.split()[0]
@@ -14032,6 +14269,7 @@ def analysis_context(binary, listing):
 			# other -- see outside.lea_targets.
 			blocked.add(comment)
 			INDIRECT_TARGETS.add(comment)
+			taken.add(comment)
 
 	# **Where an indirect jump can land**, read from the dispatch rather
 	# than guessed at. `targets.from_switch_tables` looks for runs of
@@ -14042,6 +14280,22 @@ def analysis_context(binary, listing):
 	switched, switch_tables, _dispatches = switch_targets(
 		instructions, binary, starts)
 	fresh = switched - blocked
+	TAKEN_TARGETS.clear()
+	# **A function `.pdata` begins is not by that one a pointer reaches**:
+	# the pointer is a relocation, a `lea`, or an RVA table's entry. One
+	# nothing at all is seen to reach is `UpperFlow.ways`' own case.
+	for name, values in groups.items():
+		if not name.startswith("pdata"):
+			TAKEN_TARGETS.update(values)
+	TAKEN_TARGETS.update(taken)
+	TAKEN_TARGETS.update(rva_table_entries(binary))
+	SWITCH_LANDINGS.clear()
+	for origin, targets in SWITCH_JUMPS.items():
+		for target in targets:
+			SWITCH_LANDINGS.setdefault(target, []).append(origin)
+	# A table whose jump was not matched is one a pointer reaches.
+	TAKEN_TARGETS.update(switched - set(SWITCH_LANDINGS))
+	IMPORT_SLOTS[:] = import_slots(binary)
 	blocked |= switched
 	INDIRECT_TARGETS.update(switched)
 	turned = switch_data_rows(instructions, plain) if SWITCH_GUARD else 0
@@ -14306,8 +14560,11 @@ def forward_hammock(instructions, plain, index, blocked, sources, scope,
 			# `0x1427122c4`, a `vminss` whose next instruction two `je`s
 			# reach, needed the slot's five bytes and had only nine before
 			# its `jb`; Starfield died there. Finding 366.
-			if not BRANCH_CLOSES or not mnemonic.startswith("j") \
-					or at in blocked \
+			# **And it may be a target, and a call.** The label is then
+			# where the transfer is emitted, which is all a branch into it
+			# wants of the window. A loop whose head is a `call` follows a
+			# `vmovd` so. Finding 418.
+			if not BRANCH_CLOSES or not mnemonic.startswith(("j", "call")) \
 					or at + len(moved) - address < need \
 					or not swallowable_transfer(moved, mnemonic, operands,
 					                            comment, at):
@@ -14335,6 +14592,8 @@ def forward_hammock(instructions, plain, index, blocked, sources, scope,
 			if short:
 				slot = address + need
 				need += 5
+				if closing and at + len(moved) - address < need:
+					return None, "a closing transfer leaves no room for a slot"
 				for one in short:
 					if not -128 <= slot - (one + 2) <= 127:
 						return None, "a rel8 way in does not reach a slot"

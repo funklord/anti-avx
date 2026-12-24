@@ -6868,6 +6868,142 @@ val:	.float	1.0, 2.0, 3.0, 4.0, 77.0, 6.0, 7.0, 8.0
 """)
 
 
+# **A 256-bit value comes back in ymm0, over an argument that was narrow.**
+# The caller's last write of the register is not where the value is from.
+# Finding 418.
+PROGRAMS["ymmreturn"] = (77, """
+	.text
+	.globl _start
+_start:
+	subq	$40, %rsp
+	vmovss	val(%rip), %xmm0
+	call	5f
+	vaddps	%ymm0, %ymm0, %ymm1
+	vextractf128 $1, %ymm1, %xmm2
+	vcvttss2si %xmm2, %eax
+	shrl	$1, %eax			/* (77 + 77) / 2 */
+	addq	$40, %rsp
+	ret
+	.fill	150, 2, 0xc189		/* mov %eax,%ecx: no padding */
+5:	vshufps	$0, %xmm0, %xmm0, %xmm0
+	vmovups	val(%rip), %ymm0
+	ret
+	.fill	150, 2, 0xc189		/* mov %eax,%ecx: no padding */
+func_end:
+	.fill	100, 2, 0x0b0f
+	.balign	32, 0xcc
+val:	.float	1.0, 2.0, 3.0, 4.0, 77.0, 6.0, 7.0, 8.0
+""")
+
+
+# **And through a pointer, where neither side can name the other**: a narrow
+# value goes in and a narrow one comes out, each over a slot a 256-bit write
+# left full, and each is read as 256 bits. Finding 418.
+PROGRAMS["ymmpointer"] = (77, """
+	.text
+	.globl _start
+_start:
+	pushq	%rbx
+	subq	$32, %rsp
+	leaq	5f(%rip), %rbx
+	leaq	6f(%rip), %rax
+	movq	%rax, 24(%rsp)
+	vmovups	val(%rip), %ymm0
+	vxorps	%xmm0, %xmm0, %xmm0
+	call	*%rbx				/* reads its argument */
+	vextractf128 $1, %ymm1, %xmm2
+	vcvttss2si %xmm2, %ebx			/* 77 + 0 */
+	call	*24(%rsp)			/* a zeroed upper half back */
+	vaddps	val(%rip), %ymm0, %ymm1
+	vextractf128 $1, %ymm1, %xmm2
+	vcvttss2si %xmm2, %eax
+	addl	%ebx, %eax
+	shrl	$1, %eax
+	addq	$32, %rsp
+	popq	%rbx
+	ret
+	.fill	150, 2, 0xc189		/* mov %eax,%ecx: no padding */
+5:	vaddps	val(%rip), %ymm0, %ymm1
+	ret
+	.fill	150, 2, 0xc189		/* mov %eax,%ecx: no padding */
+6:	vmovups	val(%rip), %ymm0
+	vaddps	%ymm0, %ymm0, %ymm0
+	vaddss	%xmm0, %xmm0, %xmm0
+	ret
+	.fill	150, 2, 0xc189		/* mov %eax,%ecx: no padding */
+func_end:
+	.fill	100, 2, 0x0b0f
+	.balign	32, 0xcc
+val:	.float	1.0, 2.0, 3.0, 4.0, 77.0, 6.0, 7.0, 8.0
+""")
+
+
+# **A short writer before a loop whose first instruction is a call**: the
+# window takes the call and holds the loop's head. Finding 418.
+PROGRAMS["loopcall"] = (77, """
+	.text
+	.globl _start
+_start:
+	pushq	%rbx
+	subq	$32, %rsp
+	movl	$2, %ebx
+	vmovups	val(%rip), %ymm0
+	testl	%esp, %esp
+	je	1f				/* the slot is asked for its sake */
+	jmp	2f
+	.fill	150, 2, 0xc189		/* mov %eax,%ecx: no padding */
+2:	vmovd	%eax, %xmm0
+3:	call	5f
+	decl	%ebx
+	js	1f
+	.fill	150, 2, 0xc189		/* mov %eax,%ecx: no padding */
+	jmp	3b
+1:	vaddps	val(%rip), %ymm0, %ymm1
+	vextractf128 $1, %ymm1, %xmm2
+	vcvttss2si %xmm2, %eax
+	addq	$32, %rsp
+	popq	%rbx
+	ret
+	.fill	150, 2, 0xc189		/* mov %eax,%ecx: no padding */
+5:	ret
+	.fill	150, 2, 0xc189		/* mov %eax,%ecx: no padding */
+func_end:
+	.fill	100, 2, 0x0b0f
+	.balign	32, 0xcc
+val:	.float	1.0, 2.0, 3.0, 4.0, 77.0, 6.0, 7.0, 8.0
+""")
+
+
+# **A register cleared before a `switch` and read whole in a case.** The case
+# is reached through the table alone, and the walk back has to go through it.
+# Finding 418.
+PROGRAMS["switchzero"] = (77, """
+	.text
+	.globl _start
+_start:
+	subq	$40, %rsp
+	movl	$1, %eax
+	vmovups	val(%rip), %ymm0
+	vxorps	%xmm0, %xmm0, %xmm0
+	leaq	table(%rip), %rdx
+	movslq	(%rdx,%rax,4), %rax
+	addq	%rdx, %rax
+	jmp	*%rax
+	.fill	150, 2, 0xc189		/* mov %eax,%ecx: no padding */
+1:	vaddps	val(%rip), %ymm0, %ymm1
+	vextractf128 $1, %ymm1, %xmm2
+	vcvttss2si %xmm2, %eax		/* 77 + 0 */
+	addq	$40, %rsp
+	ret
+2:	ud2
+func_end:
+	.fill	100, 2, 0x0b0f
+	.balign	32, 0xcc
+val:	.float	1.0, 2.0, 3.0, 4.0, 77.0, 6.0, 7.0, 8.0
+table:	.long	2b - table, 1b - table, 2b - table
+""")
+
+
 PROGRAMS["clearheld"] = (77, """
 	.text
 	.globl _start

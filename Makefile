@@ -1091,7 +1091,7 @@ PE_NAMES   = aliasing memory branch ymm zerofill unrolled crossblock riprel \
              twostore loopcopy lowwrite zerorun loophead zerochain \
              swallowjmp condbefore rspcopy longpair splat constant constloop \
              mxcsr splatrun splatop extract shadowspill regionlive \
-             tlsspill spanblock regioncarry swallowcall condswallow dataisland repairdrop conservative switchtable switchfar switchlost unalignedfixed memsrc varshift lanealias tramp trampnop tramptail clearpath clearjump clearcall clearheld sqrtloop guardcarry exitfirst unitpassstack cmpimm hammock unaligned ripstore reaim fwdhammock fwdspill shadowlea fwdalt rider stackride stackrsp permilmem stackflags stackpass chainstore leafsync closejcc cmpgt rvatable gaprun stubreaim hammockspill fwdborrow swallowicall ehstate spillcall leafcpuid unalignedfma128 unalignedfma213 negated
+             tlsspill spanblock regioncarry swallowcall condswallow dataisland repairdrop conservative switchtable switchfar switchlost unalignedfixed memsrc varshift lanealias tramp trampnop tramptail clearpath clearjump clearcall clearheld ymmreturn ymmpointer switchzero loopcall sqrtloop guardcarry exitfirst unitpassstack cmpimm hammock unaligned ripstore reaim fwdhammock fwdspill shadowlea fwdalt rider stackride stackrsp permilmem stackflags stackpass chainstore leafsync closejcc cmpgt rvatable gaprun stubreaim hammockspill fwdborrow swallowicall ehstate spillcall leafcpuid unalignedfma128 unalignedfma213 negated
 PE_SOURCES = $(PE_NAMES:%=$(BUILD_DIR)/pe-%.exe)
 PE_LISTINGS= $(PE_NAMES:%=$(BUILD_DIR)/pe-%.asm)
 PE_FIXED   = $(PE_NAMES:%=$(BUILD_DIR)/sse-%.exe)
@@ -1333,14 +1333,16 @@ check-verify: $(VERIFY_FIXTURES) $(PE_FIXED) $(PE_SOURCES) $(PE_LISTINGS)
 # halves ask for the repair, which the default leaves off since Finding 340,
 # and neither gives the fixture a TLS directory: with a per-thread block
 # its site takes a slot strategy and no candidate is conservative, so the
-# control would pass verify for want of its subject. Finding 386.
+# control would pass verify for want of its subject. Finding 386. Nor may
+# its `vxorps` clear a slot, which it does since the walk back sees it run
+# into the target. Finding 418.
 	@set -e; \
 	ANTI_AVX_SABOTAGE=conservative $(PYTHON) tool/detour.py \
-		--stale-repair=on --tls-synth=off apply \
+		--stale-repair=on --tls-synth=off --writer-clears=off apply \
 		$(BUILD_DIR)/pe-conservative.exe $(BUILD_DIR)/pe-conservative.asm \
 		$(BUILD_DIR)/bad-conservative.exe > /dev/null; \
 	if timeout 300 $(PYTHON) tool/detour.py --stale-repair=on \
-		--tls-synth=off verify \
+		--tls-synth=off --writer-clears=off verify \
 		$(BUILD_DIR)/pe-conservative.exe $(BUILD_DIR)/bad-conservative.exe \
 		$(BUILD_DIR)/pe-conservative.asm \
 		> $(BUILD_DIR)/verify-bad-conservative.log 2>&1; then \
