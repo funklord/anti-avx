@@ -1970,6 +1970,8 @@ STUB_BRACKETS = {}
 # {target: address} a branch re-emitted by `moved_branch` is aimed at
 # instead, set only while an earlier stub is rebuilt. Finding 374.
 STUB_REAIM = {}
+# {window: {target: address}}, what each stub placed so far was aimed at.
+STUB_AIMS = {}
 # (hammock start, jump) for every way in re-aimed inside a stub by the last
 # `place_stubs`, which `apply` must not also re-aim in `.text`.
 STUB_REAIMED = set()
@@ -10010,6 +10012,48 @@ def seat_unit(lone, slots):
 	return lone
 
 
+def unit_ahead(instructions, plain, index, blocked, sources, scope,
+               positions, ranges, islands, home, tls):
+	"""A unit window of a short site and what comes after it, or None:
+	where that is a branch target, held as a forward hammock holds it, and
+	where it is a jump or a call, taken along as the last thing the stub
+	does. LAME's `vzeroupper; jmp` are eight bytes the walk stopped in the
+	middle of, and Starfield has 186 before a `call`. Findings 377 and
+	415."""
+	global UNIT_REFUSED, UNIT_EXAMPLES
+	address, encoding = instructions[index][:2]
+	if not UNIT_HAMMOCK_RULE or not HAMMOCK_RULE or len(encoding) >= 5 \
+			or index + 1 >= len(instructions):
+		return None
+	at, moved, mnemonic, operands, comment = instructions[index + 1]
+	plan = None
+	if at in blocked:
+		ahead, plan = forward_hammock(
+			instructions, plain, index, blocked, sources, scope, positions,
+			ranges, islands, home=home, tls=tls)
+		if ahead is None:
+			HAMMOCK_REFUSED["unit forward: " + plan] += 1
+			return None
+	elif at == address + len(encoding) \
+			and mnemonic.startswith(("j", "call")) \
+			and len(encoding) + len(moved) >= 5 \
+			and swallowable_transfer(moved, mnemonic, operands, comment, at):
+		ahead = [(at, moved, comment, operands, mnemonic, None, False)]
+	else:
+		return None
+	kept = UNIT_REFUSED.copy(), {why: list(seen) for why, seen
+	                             in UNIT_EXAMPLES.items()}
+	lone = unit_candidate(instructions, plain, index, blocked, home, ranges,
+	                      scope, tls, ahead=ahead)
+	UNIT_REFUSED, UNIT_EXAMPLES = kept
+	if lone is None or not inplace.covered_by(ranges, address, lone[4]):
+		return None
+	if plan is not None:
+		HAMMOCK[address], HAMMOCK_REAIM[address], \
+			HAMMOCK_FORWARD[address] = plan
+	return lone
+
+
 def unit_alone(instructions, plain, index, blocked, home, ranges, scope,
                tls):
 	"""A unit window of a short site and nothing else, or None: one that
@@ -14646,36 +14690,21 @@ def collect(binary, listing, context=None):
 			# above reaches, and whose own address a `jae` does. The
 			# refusal it would otherwise leave is the one already counted.
 			# Finding 377.
-			if UNIT_HAMMOCK_RULE and HAMMOCK_RULE and len(encoding) < 5 \
-					and index + 1 < len(instructions) \
-					and instructions[index + 1][0] in blocked:
-				ahead, plan = forward_hammock(
-					instructions, plain, index, blocked, sources, scope,
-					positions, ranges, islands, home=home,
-					tls=tls_slot_offset)
-				if ahead is not None:
-					kept = UNIT_REFUSED.copy(), {
-						why: list(seen)
-						for why, seen in UNIT_EXAMPLES.items()}
-					lone = unit_candidate(instructions, plain, index,
-					                      blocked, home, ranges, scope,
-					                      tls_slot_offset, ahead=ahead)
-					UNIT_REFUSED, UNIT_EXAMPLES = kept
-					if lone is not None and inplace.covered_by(
-							ranges, address, lone[4]):
-						HAMMOCK[address], HAMMOCK_REAIM[address], \
-							HAMMOCK_FORWARD[address] = plan
-						candidates.append(lone)
-						continue
-				else:
-					HAMMOCK_REFUSED["unit forward: " + plan] += 1
+			lone = unit_ahead(instructions, plain, index, blocked, sources,
+			                  scope, positions, ranges, islands, home,
+			                  tls_slot_offset)
+			if lone is not None:
+				candidates.append(lone)
+				continue
 		# **A slot-clearing writer has one way in.** Every other strategy
 		# would lower it without the clear, so it is offered as a unit
 		# window or not at all. See `CLEARING_WRITERS`.
 		if address in CLEARING_WRITERS:
 			lone = seat_unit(unit_shortening(
 				instructions, plain, index, blocked, home, ranges, scope,
-				tls_slot_offset), slots)
+				tls_slot_offset), slots) or unit_ahead(
+				instructions, plain, index, blocked, sources, scope,
+				positions, ranges, islands, home, tls_slot_offset)
 			if lone is not None:
 				candidates.append(lone)
 			else:
@@ -21304,6 +21333,13 @@ def window_holding(spans, address):
 	return spans[at]
 
 
+def names_address(body, at, target):
+	"""Whether anything in `body`, a stub at `at`, has a rel32 to `target`."""
+	return any(at + end + int.from_bytes(body[end - 4:end], "little",
+	                                     signed=True) == target
+	           for end in range(4, len(body) + 1))
+
+
 def reaim_in_stubs(start, stub_address, outer, instub, spans, built, blob,
                    stub_base, home, tls):
 	"""Build each earlier stub holding a way in again, aimed at the label.
@@ -21322,6 +21358,9 @@ def reaim_in_stubs(start, stub_address, outer, instub, spans, built, blob,
 		(encoding, operands, mnemonic, window, displaced, at, scratch, pool,
 		 preceding, strategy, spill_base, length) = built[low]
 		saved = HAMMOCK_LABELS.get(low)
+		# What it was aimed at before is said again, or it would be lost.
+		aims = STUB_AIMS.setdefault(low, {}) | aims
+		STUB_AIMS[low] = aims
 		STUB_REAIM.clear()
 		STUB_REAIM.update(aims)
 		try:
@@ -21496,6 +21535,9 @@ def place_once(candidates, stub_base, spill_base=0, reasons=None,
 	pool = stub_base
 	GAP_RUNS.clear()
 	STUB_REAIMED.clear()
+	STUB_AIMS.clear()
+	# {jump: (hammock, target)} for each that an earlier hammock re-aims.
+	owner = {}
 	# What each placed stub was built from, so an earlier one can be built
 	# again with a later hammock's label in it. Finding 374.
 	built = {}
@@ -21679,9 +21721,29 @@ def place_once(candidates, stub_base, spill_base=0, reasons=None,
 		instub = {one for one in outer if inside_spans(spans, one)
 		          and window_holding(spans, one)[0] in built} \
 			if STUB_REAIM_RULE else set()
-		low = bisect.bisect_left(reserved, start)
-		if (low < len(reserved) and reserved[low] < start + window) \
-				or any(start <= one < start + window
+		# **Nor need a jump an earlier hammock re-aims stop this window.**
+		# It is taken along, aimed at that hammock's label rather than at
+		# the target it padded. Opus has a `vsqrtss` and a `jmp` back to
+		# the loop's head, which a hammock holds. Finding 415.
+		within = reserved[bisect.bisect_left(reserved, start):
+		                  bisect.bisect_left(reserved, start + window)]
+		aims = {target: built[low][5] + HAMMOCK_LABELS[low][target]
+		        for low, target in (owner[one] for one in within)}
+		carried = []
+		if within:
+			STUB_REAIM.clear()
+			STUB_REAIM.update(aims)
+			again, _prologue = build_stub(
+				start, encoding, operands, mnemonic, window, displaced,
+				stub_address, scratch, pool, preceding, strategy, spill_base,
+				None, home, tls)
+			STUB_REAIM.clear()
+			if STUB_REAIM_RULE and again is not None \
+					and len(again) == len(body) and all(
+						names_address(again, stub_address, label)
+						for label in aims.values()):
+				body, carried = again, within
+		if carried != within or any(start <= one < start + window
 				       or (inside_spans(spans, one) and one not in instub)
 				       for one in outer):
 			if reasons is not None:
@@ -21694,8 +21756,12 @@ def place_once(candidates, stub_base, spill_base=0, reasons=None,
 				              last_prologue)
 			refused.add(start)
 			continue
-		for one in outer:
+		if carried:
+			STUB_AIMS[start] = aims
+			STUB_REAIMED.update((owner[one][0], one) for one in carried)
+		for one, (target, *_rest) in outer.items():
 			bisect.insort(reserved, one)
+			owner[one] = start, target
 		spans.append((start, start + window))
 		placed.append((start, window, stub_address, len(body), prologue))
 		if gap:

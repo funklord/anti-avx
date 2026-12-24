@@ -14190,6 +14190,29 @@ number that is easy to compute is not thereby the number the claim needs.
 **`make check` was green throughout.** Nothing in the suite exercises a borrowing run with a
 clashing passenger, which is why the fixture had to come from outside it.
 
+### Finding 415 -- a short site takes the jump after it along
+
+**Three of LAME's `vzeroupper` and a `vsqrtss` of Opus still stood**, each short and with
+nothing in reach. Two of the three are followed by a `jmp`, where a unit's walk stops, though
+the two are eight bytes: the jump is now taken along as the last thing the stub does. The
+third has a branch target after it, which a forward hammock holds; Finding 377 gave 256-bit
+sites that and not the writers that clear a slot. `unit_ahead` offers both to both.
+
+**In Starfield it was 226 sites, and new ones.** Rewritten with Findings 409 to 412 it kept 186
+`vzeroupper`, each before a `call`, and 40 short writers before a branch target, where the
+image of 17 December kept none: what must clear a slot is offered as a unit or not at all, and
+the corpus had met only the `jmp`. A `call` goes along as a `jmp` does.
+
+**Opus's had its jump taken along and was refused for it**: the jump goes back to a loop's head
+that a hammock placed earlier holds, and one that a hammock re-aims had to stay in `.text`. It
+goes with the window now, aimed at that hammock's label. Finding 374 did this for a hammock
+placed after the stub. It built that stub again with the last hammock's labels only; a second
+hammock with a way in through the same stub would have undone the first one's, so what a stub
+was aimed at is now kept.
+
+LAME and Opus have no VEX left. Fixtures `clearjump`, `clearcall`, `clearheld` and `sqrtloop`:
+77 each, and a fault without it.
+
 ### Finding 414 -- a half moved in two pieces is read back late
 
 **With no dead xmm a window moved each upper half through a general-purpose register**, as two

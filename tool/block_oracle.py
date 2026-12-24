@@ -343,7 +343,9 @@ def stack_read(offset, instructions, at, index):
 	for row, forget in next_uses(instructions, at, index):
 		_address, _encoding, mnemonic, operands = row
 		if mnemonic.startswith(("pop", "leave")) \
-				or mnemonic.startswith("add") and operands.endswith(",%rsp"):
+				or operands.endswith(",%rsp") and (
+					mnemonic.startswith(("add", "mov")) or "(%rbp)" in operands
+					or operands.startswith("$0xffffffff")):
 			forget()			# the frame is being taken down
 			continue
 		if mnemonic.startswith("push") or operands.endswith(",%rsp"):

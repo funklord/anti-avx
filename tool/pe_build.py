@@ -6811,6 +6811,136 @@ val:	.float	1.0, 2.0, 3.0, 4.0, 77.0, 6.0, 7.0, 8.0
 """)
 
 
+# **The same with nothing in reach but what follows.** `clearpath` is seated
+# in the end of a window near it. Here none is, and the eight bytes of the
+# `vzeroupper` and its `jmp` are the window; in the second the next
+# instruction is a target, which a forward hammock holds. Finding 415.
+PROGRAMS["clearjump"] = (77, """
+	.text
+	.globl _start
+_start:
+	subq	$40, %rsp
+	vmovups	val(%rip), %ymm0
+	testq	%rsp, %rsp
+	jne	2f
+1:
+	vaddps	val(%rip), %ymm0, %ymm1
+	vextractf128 $1, %ymm1, %xmm2
+	vcvttss2si %xmm2, %eax		/* 77 + 0 */
+	addq	$40, %rsp
+	ret
+	.fill	150, 2, 0xc189		/* mov %eax,%ecx: no padding */
+2:	vzeroupper
+	jmp	1b
+	.fill	150, 2, 0xc189		/* mov %eax,%ecx: no padding */
+func_end:
+	.fill	100, 2, 0x0b0f
+	.balign	32, 0xcc
+val:	.float	1.0, 2.0, 3.0, 4.0, 77.0, 6.0, 7.0, 8.0
+""")
+
+
+PROGRAMS["clearcall"] = (77, """
+	.text
+	.globl _start
+_start:
+	subq	$40, %rsp
+	vmovups	val(%rip), %ymm0
+	testq	%rsp, %rsp
+	jne	2f
+1:
+	vaddps	val(%rip), %ymm0, %ymm1
+	vextractf128 $1, %ymm1, %xmm2
+	vcvttss2si %xmm2, %eax		/* 77 + 0 */
+	addq	$40, %rsp
+	ret
+	.fill	150, 2, 0xc189		/* mov %eax,%ecx: no padding */
+2:	vzeroupper
+	call	5f
+	jmp	1b
+5:	movl	$1, %eax
+	ret
+	.fill	150, 2, 0xc189		/* mov %eax,%ecx: no padding */
+func_end:
+	.fill	100, 2, 0x0b0f
+	.balign	32, 0xcc
+val:	.float	1.0, 2.0, 3.0, 4.0, 77.0, 6.0, 7.0, 8.0
+""")
+
+
+PROGRAMS["clearheld"] = (77, """
+	.text
+	.globl _start
+_start:
+	subq	$40, %rsp
+	vmovups	val(%rip), %ymm0
+	testq	%rsp, %rsp
+	jne	2f
+1:
+	vaddps	val(%rip), %ymm0, %ymm1
+	vextractf128 $1, %ymm1, %xmm2
+	vcvttss2si %xmm2, %eax		/* 77 + 0 */
+	addq	$40, %rsp
+	ret
+	.fill	150, 2, 0xc189		/* mov %eax,%ecx: no padding */
+2:	vzeroupper
+3:	xorl	%ecx, %ecx		/* a target, reached from below */
+	testl	%ecx, %ecx
+	je	1b
+	.fill	70, 2, 0xc189
+	jmp	3b
+	.fill	150, 2, 0xc189		/* mov %eax,%ecx: no padding */
+func_end:
+	.fill	100, 2, 0x0b0f
+	.balign	32, 0xcc
+val:	.float	1.0, 2.0, 3.0, 4.0, 77.0, 6.0, 7.0, 8.0
+""")
+
+
+# **And a jump that a hammock has already aimed elsewhere.** The loop's head
+# is a target a hammock holds, and the `jmp` back to it is one of the ways
+# in; the short `vsqrtss` before that jump has nothing else to take along.
+# Finding 415.
+PROGRAMS["sqrtloop"] = (77, """
+	.text
+	.globl _start
+_start:
+	subq	$40, %rsp
+	xorl	%edx, %edx
+	vmovss	big(%rip), %xmm6
+	vmovss	small(%rip), %xmm5
+	xorps	%xmm7, %xmm7
+	testl	%edx, %edx
+	js	4f
+1:	vsqrtss	%xmm6, %xmm6, %xmm2		/* the head: 65, then 2 */
+2:	addss	%xmm2, %xmm7			/* and a target too: 10 */
+	incl	%edx
+	cmpl	$2, %edx
+	je	5f
+	ja	4f
+	jmp	3f
+	.fill	75, 2, 0xc189
+3:	comiss	%xmm5, %xmm6
+	jb	4f
+	vsqrtss	%xmm5, %xmm5, %xmm6
+	jmp	1b
+	.fill	75, 2, 0xc189
+5:	movss	ten(%rip), %xmm2
+	jmp	2b
+	.fill	75, 2, 0xc189
+4:	cvttss2si %xmm7, %eax
+	addq	$40, %rsp
+	ret
+	.fill	75, 2, 0xc189
+func_end:
+	.fill	100, 2, 0x0b0f
+	.balign	32, 0xcc
+big:	.float	4225.0
+small:	.float	16.0
+ten:	.float	10.0
+""")
+
+
 # **A window in a function that asks the CPU what it can do.** The four-byte
 # `vpunpcklqdq` takes the `movq` after it along, and `isa_guard` allowed
 # nothing but VEX to change beside a `cpuid`: zstd was refused whole. The
