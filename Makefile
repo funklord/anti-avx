@@ -80,7 +80,8 @@ DEPS       = $(OBJS:.o=.d) $(TEST_OBJS:.o=.d)
 .PHONY: all test check schema schema-write check-image style style-source style-tool style-docs verify check-verify \
         check-f16c \
         check-f16c-exhaustive check-f16c-oracle check-fmaddsub check-permil \
-        check-isa check-mingw windows-kit check-integers check-random check-scalar \
+        check-isa check-mingw windows-kit check-integers check-random check-thrown \
+        check-scalar \
         check-forms check-reach check-claim check-newer check-upper \
         scan report \
         coverage disassemble patch patch-plan patch-verify detour bench outside \
@@ -1184,7 +1185,8 @@ $(BUILD_DIR)/sse-%.exe: $(BUILD_DIR)/pe-%.exe $(BUILD_DIR)/pe-%.asm \
                            tool/detour.py tool/patch.py tool/outside.py \
                            tool/scratch.py tool/targets.py tool/lower.py \
                            tool/pe_image.py tool/generated/pe.py \
-                           tool/scalar.py tool/whole.py tool/stub_check.py
+                           tool/scalar.py tool/whole.py tool/stub_check.py \
+                           tool/handler_check.py
 	$(PYTHON) tool/detour.py apply $(BUILD_DIR)/pe-$*.exe \
 	          $(BUILD_DIR)/pe-$*.asm $@
 
@@ -1952,12 +1954,15 @@ check-integers: $(BUILD_DIR)/integers-sse.exe $(BUILD_DIR)/integers-lzcnt.exe \
 # are fixed, so a failure is one to look at rather than one to run again;
 # `make check-random RANDOM_SEEDS="1200 1400"` asks others. Finding 419.
 # Those from 10000 on have a wider vocabulary, Finding 420, and from 20000
-# BMI and 64-bit numbers as well, Finding 421.
+# BMI and 64-bit numbers as well, Finding 421. From 30000 they are C++ that
+# throws and catches, every fourth with Microsoft's exceptions, Finding 423.
 RANDOM_SEEDS = 0 40
 WIDER_SEEDS = 10000 10080
 SCALAR_SEEDS = 20000 20080
+THROWN_SEEDS = 30000 30024
 # What once failed and no fixture of `check-pe` holds. Finding 422.
-PAST_SEEDS = 10121 10278 10354 10732 10844 20105 20114 20359 20631
+PAST_SEEDS = 10121 10278 10354 10732 10844 20105 20114 20359 20631 \
+             30057 30065 30145
 
 check-random: anti-avx
 	@command -v wine >/dev/null 2>&1 || \
@@ -1966,11 +1971,69 @@ check-random: anti-avx
 	$(WINE_CANARY)
 	@trap '$(WINE_STOP)' EXIT; \
 	for seeds in "$(RANDOM_SEEDS)" "$(WIDER_SEEDS)" \
-		"$(SCALAR_SEEDS)" \
+		"$(SCALAR_SEEDS)" "$(THROWN_SEEDS)" \
 		$(foreach seed,$(PAST_SEEDS),"$(seed) $$(($(seed) + 1))"); do \
 		$(WINE_ENV) python3 tool/random_programs.py $$seeds \
 			$(BUILD_DIR)/random || exit 1; \
 	done
+
+# **Exceptions through calls and loads that a stub holds**, under each
+# handler there is: gcc's and clang's C++, Microsoft's, and `__try`. The
+# rewrite prints what the source does with AVX2, or for `__try`, which Linux
+# has not, what `fixture/mingw/tried.want` says. And with the stubs' tables
+# left out `verify` has to refuse it, or the check has shown nothing.
+# Finding 423.
+THROWN = gcc clang microsoft try
+THROWN_FLAGS = -O2 -mavx2 -static
+
+$(BUILD_DIR)/thrown-gcc.exe: fixture/mingw/thrown.cpp | $(BUILD_DIR)
+	x86_64-w64-mingw32-g++ $(THROWN_FLAGS) -s -o $@ $<
+
+$(BUILD_DIR)/thrown-clang.exe: fixture/mingw/thrown.cpp | $(BUILD_DIR)
+	clang++ --target=x86_64-w64-mingw32 $(THROWN_FLAGS) -s -o $@ $<
+
+$(BUILD_DIR)/thrown-microsoft.exe: fixture/mingw/thrown.cpp \
+                                   tool/random_programs.py | $(BUILD_DIR)
+	$(PYTHON) tool/random_programs.py microsoft $< $@ $(THROWN_FLAGS)
+	x86_64-w64-mingw32-strip $@
+
+$(BUILD_DIR)/thrown-try.exe: fixture/mingw/tried.c | $(BUILD_DIR)
+	clang --target=x86_64-w64-mingw32 -fms-extensions -O3 -mavx2 -static \
+		-w -s -o $@ $<
+
+$(BUILD_DIR)/thrown-native: fixture/mingw/thrown.cpp | $(BUILD_DIR)
+	g++ $(THROWN_FLAGS) -o $@ $<
+
+check-thrown: anti-avx $(BUILD_DIR)/thrown-native \
+              $(THROWN:%=$(BUILD_DIR)/thrown-%.exe)
+	@command -v wine >/dev/null 2>&1 || \
+		{ echo "check-thrown: wine is not installed"; exit 1; }
+	@mkdir -p $(PE_PREFIX)
+	$(WINE_CANARY)
+	@trap '$(WINE_STOP)' EXIT; \
+	want=$(BUILD_DIR)/thrown.want; at=$(BUILD_DIR)/thrown; \
+	timeout 120 qemu-x86_64 -cpu max $$at-native > $$want || exit 1; \
+	for one in $(THROWN); do \
+		[ $$one != try ] || want=fixture/mingw/tried.want; \
+		./anti-avx $$at-$$one.exe $$at-$$one-sse.exe > $$at.log 2>&1 || \
+			{ cat $$at.log; exit 1; }; \
+		$(WINE_ENV) timeout 120 wine $$at-$$one-sse.exe 2>/dev/null \
+			| tr -d '\r' > $$at.got; \
+		diff $$want $$at.got || \
+			{ echo "check-thrown: $$one's exceptions go astray"; exit 1; }; \
+		objdump -d -j .text $$at-$$one.exe > $$at.asm; \
+		$(PYTHON) -c "import sys; sys.path.insert(0, 'tool'); \
+import detour; detour.HANDLER_RULE = False; \
+detour.main(sys.argv[1:])" apply $$at-$$one.exe $$at.asm $$at-off.exe \
+			> $$at.log 2>&1 || { cat $$at.log; exit 1; }; \
+		if $(PYTHON) tool/detour.py verify $$at-$$one.exe $$at-off.exe \
+				$$at.asm 2>&1 | grep -q 'handled otherwise'; then :; else \
+			echo "check-thrown: verify let $$one's stubs go without tables"; \
+			exit 1; \
+		fi; \
+	done; \
+	echo "check-thrown: gcc's, clang's and Microsoft's C++ exceptions and"; \
+	echo "              __try pass through stubs, and verify asks for it"
 
 # **A DLL with no C runtime, whose rewrite stands a per-thread block up**,
 # built twice: with no TLS directory, so the rewrite adds one, and with an
@@ -2584,6 +2647,7 @@ help:
 	@echo '  check-integers'
 	@echo '              a Haswell build of real C++, rewritten and run'
 	@echo '  check-random'
+	@echo '  check-thrown'
 	@echo '              random programs passing ymm values, against qemu'
 	@echo '  check-reach whether an image needs the rewrite, on a known pair'
 	@echo '  check-claim a program that refuses to start without AVX2'

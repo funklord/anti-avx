@@ -5,7 +5,7 @@ Every other check has one instruction, one fixture somebody thought of, or a
 program nobody can vary. What went wrong in between was how a value travels:
 back from a call in ymm0, into a `switch` case, through a pointer, past the
 end of a frame. `verify` could not say so, since it asks the same walk.
-Findings 418 to 421.
+Findings 418 to 423.
 
 A program is a few functions of random signatures, each calling the ones
 before it directly and through pointers, with branches, loops, switches and
@@ -18,6 +18,9 @@ and clang disagree on seed 724, and both are right. A NaN is printed as one
 value: which one comes out is not compared.
 
     random_programs.py FIRST END [DIRECTORY]
+    random_programs.py microsoft SOURCE IMAGE [FLAG]...
+
+The second builds a C++ source with Microsoft's exceptions, for a fixture.
 
 A seed is a program, always the same one. What fails is kept in DIRECTORY,
 by its seed: the source, both builds and the rewrite. The rest is removed.
@@ -26,13 +29,14 @@ It ends when its seeds do: each process has a limit of its own.
 """
 import os
 import random
+import re
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-SECONDS = 120
+SECONDS = 400		# A C++ runtime takes a minute on a busy machine.
 LEVELS = ("-O1", "-O2", "-O2", "-O3", "-Os")
 TYPES = {"F": "F", "I": "I", "X": "X", "Y": "Y", "f": "float", "i": "int",
          "l": "L"}
@@ -141,6 +145,36 @@ MORE = {
 # LZCNT, MOVBE and F16C, and 64-bit numbers, `l`, so that general registers
 # are as short as vector ones. Finding 421.
 SCALAR = 20000
+# And from here on C++ whose functions throw and catch: gcc's and clang's
+# exceptions, and Microsoft's for a quarter of them. Finding 423.
+THROWN = 30000
+# What clang needs of a C runtime it has no headers for: `_mm_malloc` is
+# wanted by nobody, and a thrown `int` names the vtable of a type that is
+# compared by its name.
+MICROSOFT = """#define _MM_MALLOC_H_INCLUDED
+#define __MM_MALLOC_H
+extern "C" int printf(const char *, ...);
+extern "C" int puts(const char *);
+extern "C" int _fltused = 0;
+"""
+STARTUP = """	.globl "??_7type_info@@6B@", __chkstk, _start
+	.data
+"??_7type_info@@6B@":
+	.quad 0
+	.text
+__chkstk:
+	jmp ___chkstk_ms
+_start:
+	subq $40, %rsp
+	call main
+	movl %eax, %ecx
+	call exit
+"""
+RUNTIME = """LIBRARY vcruntime140.dll
+EXPORTS
+__CxxFrameHandler3
+_CxxThrowException
+"""
 WHOLE = {
 	"F": ("_mm256_cvtph_ps([Y])", "_mm256_set1_ps((float)([l]&4095))",
 	      "_mm256_castpd_ps(_mm256_cvtps_pd([X]))"),
@@ -235,11 +269,19 @@ class Program:
 		self.made = {kind: MADE[kind] + (MORE[kind] if self.wider else ())
 		             for kind in MADE}
 		self.scalar = seed >= SCALAR
+		self.throws = seed >= THROWN
+		# **Microsoft's C++ has its arguments evaluated from the right**, and
+		# the reference has not: an expression there gets one piece whose
+		# order against another could be seen, a call or a use of an array.
+		self.ordered = self.throws and seed % 4 == 1
+		self.inside = self.placed = 0
 		if self.scalar:
 			self.made = {kind: self.made.get(kind, ()) + WHOLE[kind]
 			             for kind in WHOLE}
 		self.signatures = []
 		parts = [HEAD, NUMBERS] if self.scalar else [HEAD]
+		if self.throws:
+			parts.append("static int caught;\n")
 		for _ in range(self.random.randrange(5, 11)):
 			parts.append(self.function())
 		parts.append(self.main())
@@ -247,20 +289,33 @@ class Program:
 
 	def value(self, kind, known, depth):
 		"""An expression of type `kind` out of the names in `known`."""
+		if not self.inside:
+			self.placed = False
+		self.inside += 1
+		made = self.piece(kind, known, depth)
+		self.inside -= 1
+		return made
+
+	def piece(self, kind, known, depth):
 		pick = self.random
 		names = [name for name, one in known if one == kind]
 		if depth <= 0:
 			return pick.choice(names) if names else NOTHING[kind]
 		callable_ = [k for k, (result, _) in enumerate(self.signatures)
-		             if result == kind]
+		             if result == kind and not self.placed]
 		if callable_ and pick.random() < .4:
+			self.placed = self.ordered
 			k = pick.choice(callable_)
 			how = "f" if pick.random() < .65 else "p"
 			given = ",".join(self.value(one, known, depth - 1)
 			                 for one in self.signatures[k][1])
 			return f"{how}{k}({given})"
-		out = []
-		for piece in pick.choice(self.made[kind]).replace("]", "[").split("["):
+		out, made = [], self.made[kind]
+		if self.placed:
+			made = [one for one in made if not SEEN.search(one)]
+		made = pick.choice(made)
+		self.placed |= self.ordered and bool(SEEN.search(made))
+		for piece in made.replace("]", "[").split("["):
 			if len(out) % 2 == 0:
 				out.append(piece)
 			elif piece in TYPES:
@@ -326,12 +381,22 @@ class Program:
 			return [f"switch ({number()} & 7) {{"] + [
 				f"case {case}: {assign(one)} {assign(other)} break;"
 				for case in range(6)] + ["}"]
+		if kind < .6 and self.ordered:
+			return [f"{{ int at = {number()} & 127; F it = "
+			        f"{self.value('F', known, 1)};"
+			        " _mm256_storeu_ps(mem + at, it); }"]
 		if kind < .6:
 			return [f"_mm256_storeu_ps(mem + ({number()} & 127), "
 			        f"{self.value('F', known, 1)});"]
 		if kind < .7:
 			return [f"if ({number()} & 1)",
 			        f"\treturn {self.value(result, known, 1)};"]
+		if self.throws and kind < .78:
+			return [f"if (({number()} & 7) == {pick.randrange(8)})",
+			        f"\tthrow {number()};"]
+		if self.throws and kind < .95:
+			return [f"try {{ {assign(one)} {assign(other)} }}",
+			        f"catch (int e) {{ caught += e; {assign(one)} }}"]
 		return []
 
 	def main(self):
@@ -345,10 +410,39 @@ class Program:
 			for k, (result, given) in enumerate(self.signatures):
 				call = ",".join(ARGUMENT[one].format(self.random.randrange(100))
 				                for one in given)
-				lines.append(f"show({SHOWN[result].format(f'f{k}({call})')});")
+				shown = f"show({SHOWN[result].format(f'f{k}({call})')});"
+				lines.append(shown if not self.throws else f"try {{ {shown} }}"
+				             " catch (int e) { printf(\"%d %d\\n\", e, caught); }")
 				if self.wider:
 					lines.append("show(_mm256_loadu_ps(mem + 96));")
 		return "int main(void)\n{\n\t" + "\n\t".join(lines) + "\n}\n"
+
+
+# What of `MADE` and the rest uses an array.
+SEEN = re.compile(r"\bmem\b|swapped")
+
+
+def microsoft(flags, source, original, where):
+	"""The commands that build `source` with Microsoft's exceptions."""
+	stem = where / source.stem
+	shim, start, names, told = (Path(f"{stem}{end}") for end in (
+		"-ms.cpp", "-start.s", "-names.def", "-names.a"))
+	text = source.read_text().replace("#include <stdio.h>\n", "")
+	shim.write_text(MICROSOFT + text)
+	start.write_text(STARTUP)
+	names.write_text(RUNTIME)
+	made = [Path(f"{stem}-ms.o"), Path(f"{stem}-start.o")]
+	tool = "x86_64-w64-mingw32-"
+	return [
+		["clang++", "--target=x86_64-pc-windows-msvc",
+		 "-DCONVENTION=__vectorcall", "-D_WIN32",
+		 *(flag for flag in flags if flag != "-static"),
+		 "-c", shim, "-o", made[0]],
+		[tool + "gcc", "-c", start, "-o", made[1]],
+		[tool + "dlltool", "-d", names, "-l", told],
+		[tool + "gcc", "-nostdlib", "-Wl,-e,_start", *made, told,
+		 "-lmsvcrt", "-lgcc", "-lkernel32", "-o", original],
+	], [shim, start, names, told, *made]
 
 
 def run(command):
@@ -373,16 +467,22 @@ def judge(seed, where):
 		exact = ["--fma=exact"]
 	if seed >= SCALAR:
 		flags += ["-mbmi", "-mbmi2", "-mlzcnt", "-mmovbe", "-mf16c"]
-	linux = "clang" if seed % 4 else "gcc"
+	compilers = "clang", "gcc"
+	if seed >= THROWN:
+		flags += ["-x", "c++"]
+		compilers = "clang++", "g++"
+	linux = compilers[0] if seed % 4 else compilers[1]
 	if seed % 4:
-		windows = ["clang", "--target=x86_64-w64-mingw32",
+		windows = [compilers[0], "--target=x86_64-w64-mingw32",
 		           "-DCONVENTION=__vectorcall"]
 	else:
 		# gcc keeps no 32-byte alignment on a Windows stack.
-		windows = ["x86_64-w64-mingw32-gcc", "-DCONVENTION=",
+		windows = ["x86_64-w64-mingw32-" + compilers[1], "-DCONVENTION=",
 		           "-Wa,-muse-unaligned-vector-move"]
-	for command in ([*windows, *flags, source, "-o", original],
-	                [linux, *flags, source, "-o", native]):
+	builds, extra = [[*windows, *flags, source, "-o", original]], []
+	if seed >= THROWN and seed % 4 == 1:
+		builds, extra = microsoft(flags, source, original, where)
+	for command in (*builds, [linux, *flags, source, "-o", native]):
 		built = run(command)
 		if built.returncode:
 			return "does not build: " + built.stderr[:300]
@@ -390,6 +490,8 @@ def judge(seed, where):
 	if want.returncode or not want.stdout:
 		return f"qemu exited {want.returncode}"
 	made = run([ROOT / "anti-avx", *exact, original, rewritten])
+	if made.returncode == 124:
+		return f"not rewritten within {SECONDS} seconds"
 	if made.returncode:
 		return "refused: " + (made.stdout + made.stderr)[-300:]
 	got = run(["wine", rewritten])
@@ -400,12 +502,24 @@ def judge(seed, where):
 	         if i >= len(lines) or lines[i] != line]
 	if wrong or len(lines) != len(want.stdout.splitlines()):
 		return f"WRONG in {len(wrong)} of {len(lines)} values, first {wrong[:1]}"
-	for one in (source, original, rewritten, native):
+	for one in (source, original, rewritten, native, *extra):
 		one.unlink()
 	return None
 
 
 def main(argv):
+	if argv[:1] == ["microsoft"]:
+		image = Path(argv[2])
+		commands, extra = microsoft(argv[3:], Path(argv[1]), image,
+		                            image.parent)
+		for command in commands:
+			built = run(command)
+			if built.returncode:
+				print(built.stderr, file=sys.stderr)
+				return 1
+		for one in extra:
+			one.unlink()
+		return 0
 	if len(argv) not in (2, 3) or argv[0] in ("-h", "--help"):
 		print(__doc__.strip())
 		return 0 if argv and argv[0] in ("-h", "--help") else 2

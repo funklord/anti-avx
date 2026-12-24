@@ -65,6 +65,7 @@ from collections import Counter, defaultdict, deque
 
 HERE = __import__("pathlib").Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+import handler_check
 import lower
 import isa_guard
 import outside
@@ -1989,6 +1990,10 @@ UNIT_PASSENGER_RULE = True
 # Whether every stub of a function `__CxxFrameHandler4` handles gets a
 # segment of that function's IP-to-state map. Finding 380.
 EH_SEGMENT_RULE = True
+# And whether those of a function gcc's handler, `__CxxFrameHandler3` or
+# `__C_specific_handler` handles get what those look them up by.
+# Finding 423.
+HANDLER_RULE = True
 # {stub address: (window start, [(return in the stub, original return)])}
 # for every stub `build_stub` last built there, and the list the build in
 # progress appends its moved calls to. Finding 380.
@@ -16563,10 +16568,11 @@ def eh_segments(data, stubs, existing, at_rva):
 	Finding 380.
 	"""
 	slot = iat_rva(data, "__CxxFrameHandler4")
+	vouched = target_set.vouched_cxx(data)
 	starts = [begin for begin, _e, _u in existing]
 	image_base = pe_image.headers(data).image_base
 	counts = Counter()
-	owners = defaultdict(list)
+	owners, cookies = defaultdict(list), set()
 	for stub_rva, stub_end, site_rva, stub_address in stubs:
 		position = bisect.bisect_right(starts, site_rva) - 1
 		if position < 0 or site_rva >= existing[position][1]:
@@ -16582,12 +16588,21 @@ def eh_segments(data, stubs, existing, at_rva):
 		after = at + unwind.tail_offset
 		handler = struct.unpack_from("<I", data, after)[0]
 		thunk = rva_to_offset(data, handler)
-		if slot is None or thunk is None \
-				or data[thunk:thunk + 2] != b"\xff\x25" \
-				or handler + 6 + struct.unpack_from(
-					"<i", data, thunk + 2)[0] != slot:
+		imported = slot is not None and thunk is not None \
+			and data[thunk:thunk + 2] == b"\xff\x25" \
+			and handler + 6 + struct.unpack_from(
+				"<i", data, thunk + 2)[0] == slot
+		# Or linked into the image, or behind `__GSHandlerCheck_EH4`: a
+		# `FuncInfo` that is no `FuncInfo3`. Finding 423.
+		if not imported and (
+				primary[0] not in vouched or struct.unpack_from(
+					"<I", data, rva_to_offset(data, struct.unpack_from(
+						"<I", data, after + 4)[0]))[0] & ~3
+				== target_set.FUNCINFO3):
 			counts["stubs in a function another handler handles"] += 1
 			continue
+		if not imported:
+			cookies.add(primary)
 		owners[primary].append((stub_rva, stub_end, stub_address))
 	blob, replace = bytearray(), {}
 	for primary, held in sorted(owners.items()):
@@ -16659,13 +16674,223 @@ def eh_segments(data, stubs, existing, at_rva):
 		blob += b"\0" * (-len(blob) % 4)
 		copied = at_rva + len(blob)
 		blob += data[at:codes_end + 4] + struct.pack("<I", funcinfo)
+		if primary in cookies:
+			blob += data[codes_end + 8:codes_end + 8 + COOKIE_DATA]
+			blob += b"\0" * (-len(blob) % 4)
 		replace[primary] = (primary[0], primary[1], copied)
 		counts["functions given a separated map"] += 1
 	return bytes(blob), replace, counts
 
 
+def write_leb(value):
+	"""A DWARF ULEB128 number, of 64 bits, so that -1 is one too."""
+	value &= (1 << 64) - 1
+	out = bytearray()
+	while value > 0x7F:
+		out.append(value & 0x7F | 0x80)
+		value >>= 7
+	return bytes(out) + bytes([value])
+
+
+def actions_used(data, at, wanted):
+	"""How much of the action table at `at` the actions `wanted` reach."""
+	size, work, seen = 0, [one - 1 for one in wanted if one], set()
+	while work:
+		one = work.pop()
+		if one in seen or one < 0:
+			continue
+		seen.add(one)
+		_filter, ahead = target_set.read_leb(data, at + one)
+		step, after = target_set.read_leb(data, ahead, True)
+		size = max(size, after - at)
+		if step:
+			work.append(ahead - at + step)
+	return size
+
+
+# What `__GSHandlerCheck_EH` and its kin keep behind the C++ or `__try`
+# data: a cookie's offset with flags in it, and two numbers more if one of
+# them is set. Copied whether it is there or not.
+COOKIE_DATA = 12
+
+
+def record_calls(stubs, existing, base):
+	"""`(record's begin, its primary, return address, the original's)` for
+	every call in a stub, the record being that which the return is in."""
+	records = sorted((begin, end, site) for begin, end, site, _at in stubs)
+	begins = [record[0] for record in records]
+	starts = [begin for begin, _e, _u in existing]
+	for address in sorted({address for *_record, address in stubs}):
+		for back, original in sorted(set(STUB_CALLS.get(address,
+		                                                (None, []))[1])):
+			k = bisect.bisect_right(begins, back - base) - 1
+			if k < 0 or back - base >= records[k][1]:
+				continue
+			i = bisect.bisect_right(starts, records[k][2]) - 1
+			if i >= 0 and records[k][2] < existing[i][1]:
+				yield (records[k][0], existing[i], back - base,
+				       original - base)
+
+
+def pad_segments(data, stubs, existing, at_rva, counts):
+	"""gcc's and clang's exception state for the calls in stubs. Returns
+	(bytes placed at `at_rva`, {record begin: what it chains to}).
+
+	**Their handler finds a call in its function's table by how far it is
+	from the begin of the `.pdata` record that holds it**, and a call it
+	does not find means `terminate`. A stub's record is not the function's:
+	a program that threw through one stopped with "terminate called after
+	throwing an instance of 'int'", inside its `try`.
+
+	So a record of a stub that a call returns into chains to a copy of the
+	function's unwind block with a table of its own: the calls that return
+	there, each with the landing pad and the action the original's return
+	address has. The table says itself where its pads are counted from, and
+	the type table stays the program's, reached by a distance that wraps:
+	its entries are relative to themselves or relocated.
+
+	The handler asks about the byte before a return address. Where a record
+	begins with one, that byte is at -1. Finding 423.
+	"""
+	base = pe_image.headers(data).image_base
+	tables, held = target_set.gcc_tables(data, base), {}
+	if not tables:
+		return b"", {}
+	for begin, primary, back, original in record_calls(stubs, existing, base):
+		if primary[0] not in tables:
+			continue
+		for low, high, pad, action in tables[primary[0]][1][0]:
+			if low <= original - 1 < high:
+				held.setdefault((begin, primary), {})[back - 1 - begin] \
+					= pad, action
+				counts["calls given their landing pad" if pad
+				       else "calls nothing catches"] += 1
+				break
+		else:
+			# Not in the program's table either: `terminate` is right.
+			counts["calls the table does not hold"] += 1
+	blob, chains = bytearray(), {}
+	for (begin, primary), calls in sorted(held.items()):
+		at, unwind = pe_image.unwind_info(data, primary[2])
+		_where, (_sites, actions, types) = tables[primary[0]]
+		copied = at_rva + len(blob)
+		blob += data[at:at + unwind.tail_offset + 4]
+		blob += bytes([target_set.LSDA_FROM_HERE])
+		blob += struct.pack("<i", primary[0] - (at_rva + len(blob)))
+		size = actions_used(data, actions,
+		                    [action for _pad, action in calls.values()])
+		if types is None:
+			blob += bytes([target_set.LSDA_OMIT])
+		else:
+			# From behind the number, which is ten bytes long, being
+			# negative: the program's sections come before this one.
+			blob += bytes([types[0]])
+			blob += write_leb(primary[2] + types[1] - at
+			                  - (at_rva + len(blob) + 10))
+		rows = b"".join(
+			write_leb(offset) + write_leb(1)
+			+ write_leb(pad - primary[0] if pad else 0) + write_leb(action)
+			for offset, (pad, action) in sorted(calls.items()))
+		blob += bytes([target_set.LSDA_ULEB]) + write_leb(len(rows)) + rows
+		blob += data[actions:actions + size]
+		blob += b"\0" * (-len(blob) % 4)
+		chains[begin] = primary[0], primary[1], copied
+		counts["stub records given a landing pad table"] += 1
+	return bytes(blob), chains
+
+
+def scope_segments(data, stubs, existing, at_rva, counts):
+	"""`__C_specific_handler`'s scopes for the stubs. Returns what
+	`pad_segments` does.
+
+	**It looks for the address itself in a list of ranges**, and a stub is
+	in none: neither `__except` nor `__finally` ran for a fault or a raise
+	in one. A record of a stub inside a `__try` chains to a copy of the
+	function's block whose scopes are those around the site, in their
+	order, each as long as the record. No window goes across an edge, see
+	`targets.scope_edges`. Finding 423.
+	"""
+	tables = target_set.scope_tables(data)
+	starts = [begin for begin, _e, _u in existing]
+	blob, chains = bytearray(), {}
+	for begin, end, site, _address in sorted(stubs) if tables else ():
+		i = bisect.bisect_right(starts, site) - 1
+		if i < 0 or site >= existing[i][1] or existing[i][0] not in tables:
+			continue
+		primary = existing[i]
+		where, scopes = tables[primary[0]]
+		around = [scope for scope in scopes if scope[0] <= site < scope[1]]
+		if not around:
+			continue
+		at, unwind = pe_image.unwind_info(data, primary[2])
+		behind = where + 4 + 16 * len(scopes)
+		chains[begin] = primary[0], primary[1], at_rva + len(blob)
+		blob += data[at:at + unwind.tail_offset + 4]
+		blob += struct.pack("<I", len(around))
+		for _low, _high, handler, jump in around:
+			blob += struct.pack("<IIII", begin, end, handler, jump)
+		blob += data[behind:behind + COOKIE_DATA]
+		blob += b"\0" * (-len(blob) % 4)
+		counts["stub records inside a __try"] += 1
+	return bytes(blob), chains
+
+
+def map_segments(data, stubs, existing, at_rva, counts):
+	"""`__CxxFrameHandler3`'s state for the calls in stubs. Returns (bytes
+	placed at `at_rva`, {old primary: new primary}).
+
+	**It looks the address up in one sorted map of the whole function**,
+	and every stub is past its end, so each was in the last state there is:
+	none. The map is copied with the calls' return addresses behind, as the
+	stubs come after `.text`, each in the state the original's has, and so
+	is the `FuncInfo` that names it. A function and its catch funclets have
+	one `FuncInfo` between them, and go on having one. Finding 423.
+	"""
+	base = pe_image.headers(data).image_base
+	infos, users = {}, defaultdict(list)
+	for begin, _end, _unwind, _at, after in target_set.handled(data):
+		info = struct.unpack_from("<I", data, after)[0]
+		where = rva_to_offset(data, info)
+		if where is not None and where + 40 <= len(data) \
+				and struct.unpack_from("<I", data, where)[0] & ~3 \
+				== target_set.FUNCINFO3:
+			infos[begin] = info
+			users[info].append((begin, after))
+	calls = defaultdict(dict)
+	for _record, primary, back, original in record_calls(stubs, existing,
+	                                                     base):
+		if primary[0] in infos:
+			calls[infos[primary[0]]][back] = original
+	by_begin = {entry[0]: entry for entry in existing}
+	blob, replace = bytearray(), {}
+	for info, moved in sorted(calls.items()):
+		where = rva_to_offset(data, info)
+		count, rva = struct.unpack_from("<II", data, where + 20)
+		at = rva_to_offset(data, rva)
+		states = [struct.unpack_from("<Ii", data, at + 8 * i)
+		          for i in range(count)]
+		table = at_rva + len(blob)
+		blob += data[at:at + 8 * count]
+		for back, original in sorted(moved.items()):
+			blob += struct.pack("<Ii", back, state_at(states, original))
+			counts["calls given their state in a FuncInfo3"] += 1
+		copied = at_rva + len(blob)
+		blob += data[where:where + 20]
+		blob += struct.pack("<II", count + len(moved), table)
+		blob += data[where + 28:where + 40]
+		for begin, after in users[info]:
+			primary = by_begin[begin]
+			block = at_rva + len(blob)
+			at, _unwind = pe_image.unwind_info(data, primary[2])
+			blob += data[at:after] + struct.pack("<I", copied)
+			blob += data[after + 4:after + 4 + COOKIE_DATA]
+			blob += b"\0" * (-len(blob) % 4)
+			replace[primary] = primary[0], primary[1], block
+	return bytes(blob), replace
+
+
 def stub_unwind(extents, prologues, image_base, existing, xdata_rva,
-                helpers=(), frames=()):
+                helpers=(), frames=(), chains=None):
 	"""Unwind data for every stub. Returns (xdata bytes, pdata bytes).
 
 	**A stub is a piece of the function it was cut out of, not a function.**
@@ -16702,7 +16927,7 @@ def stub_unwind(extents, prologues, image_base, existing, xdata_rva,
 		position = bisect.bisect_right(starts, site_rva) - 1
 		primary = None
 		if position >= 0 and site_rva < existing[position][1]:
-			primary = existing[position]
+			primary = (chains or {}).get(stub_rva, existing[position])
 		key = (primary, prologue, frame)
 		offset = blocks.get(key)
 		if offset is None:
@@ -17459,6 +17684,7 @@ def selftest():
 	failures += spill_slot_selftest()
 
 	failures += stub_check.selftest()
+	failures += handler_check.selftest()
 	if failures:
 		# **Not "lowerings".** Every selftest above adds to this counter,
 		# so a failure in any of them was reported as a wrong lowering --
@@ -19185,7 +19411,9 @@ def switch_selftest():
 	lent = [(1, "bsr    %eax,%edi"), (2, "mov    %gs:0x58,%rax"),
 	        (3, "mov    0x5a5a5a5a(%rax),%rax"), (4, "movups %xmm0,0x10(%rax)")]
 	for rows, want in (
-			(lent, True), (lent + [(5, "bsr    %eax,%ecx")], False),
+			(lent, True), ([(0, "xchg   %rcx,%rax")] + lent, True),
+			(lent + [(5, "xchg   %rcx,%rax")], False),
+			(lent + [(5, "bsr    %eax,%ecx")], False),
 			(lent + [(5, "movups (%rdi,%rax,4),%xmm0")], False),
 			(lent + [(5, "movups 0x28(%rax),%xmm0")], False)):
 		if only_a_pointer(rows, 0, {0x18}) != want:
@@ -23137,11 +23365,28 @@ def apply_all(binary, listing, output):
 		existing = [replace.get(entry, entry) for entry in existing]
 		print("apply: C++ EH state for stubs: " + ", ".join(
 			f"{why} {count:,}" for why, count in sorted(told.items())))
+	# And of every other handler this knows. Finding 423.
+	chains = {}
+	if HANDLER_RULE:
+		told, plainly = Counter(), existing_pdata(image)
+		for build in (pad_segments, scope_segments):
+			more, given = build(image, held, plainly,
+			                    xdata_rva + len(segments), told)
+			segments += more
+			chains.update(given)
+		more, given = map_segments(image, held, plainly,
+		                           xdata_rva + len(segments), told)
+		segments += more
+		existing = [given.get(entry, entry) for entry in existing]
+		if told:
+			print("apply: exception state for stubs: " + ", ".join(
+				f"{why} {count:,}" for why, count in sorted(told.items())))
 	helpers = [(stub_base - image_base + offset,
 	            stub_base - image_base + offset + length)
 	           for offset, length in fma_helper_extents()]
 	xdata, pdata = stub_unwind(extents, prologues, image_base, existing,
-	                           xdata_rva + len(segments), helpers, frames)
+	                           xdata_rva + len(segments), helpers, frames,
+	                           chains)
 	xdata = segments + xdata
 	# Not where no stub needs unwind data: see `header_problems`.
 	if xdata:
@@ -23640,7 +23885,9 @@ def only_a_pointer(rows, number, uses=()):
 	be loaded with the thread's pointers and be the base of an operand;
 	anything else could be the program's own read of it, come too late. So
 	could an operand with an index, and one the program has as well, whose
-	displacements are `uses`, or a part of it. Pure. Finding 421.
+	displacements are `uses`, or a part of it. An exchange ahead of the
+	first write is no write: the caller follows whose value is where. Pure.
+	Finding 421.
 	"""
 	begun = False
 	theirs = {low + part for low in uses for part in range(0, 32, 4)}
@@ -23662,6 +23909,9 @@ def only_a_pointer(rows, number, uses=()):
 				and (fields[0].startswith("%gs:") or begun and re.fullmatch(
 					r"(0x[0-9a-f]+)?\(" + fields[1] + r"\)", fields[0])):
 			begun = True
+		elif mnemonic == "xchg" and not begun:
+			# A shift's count changed over with `%rcx`, and back after it.
+			continue
 		elif begun or GPR_ALIASES.get(fields[-1][1:]) == number:
 			return False
 	return begun
@@ -23694,6 +23944,19 @@ def covered_starts(original, patched, bounds):
 			target = at + 5 + struct.unpack_from("<i", data, where + 1)[0]
 			if not low <= target < low + size:
 				out.add(start)
+	return out
+
+
+def returns_of(text, but):
+	"""The return address of every call in a listing `but` those lines."""
+	out, called = [], False
+	for line in text.splitlines():
+		parts = line.split("\t")
+		if len(parts) < 3 or not parts[0].strip().endswith(":"):
+			continue
+		if called:
+			out.append(int(parts[0].strip()[:-1], 16))
+		called = parts[2].split()[:1] in (["call"], ["callq"]) 			and not but(line)
 	return out
 
 
@@ -24759,6 +25022,23 @@ def verify(original, patched, listing=None):
 			      "read before it is written"
 			      + "".join(f", {count:,} {what}" for what, count
 			                in told.items()))
+		# **And what an exception finds there.** See `handler_check`.
+		# Finding 423.
+		loose, told = handler_check.handler_problems(
+			a, b, placed, returns_of(done.stdout, helper_call),
+			[row[0] + len(row[1]) for row in instructions
+			 if row[2].startswith("call")])
+		if loose:
+			print(f"verify: FAILED -- {len(loose):,} stub(s) an exception "
+			      f"would be handled otherwise in", file=sys.stderr)
+			for site, stub_at, what in loose[:8]:
+				print(f"    site 0x{site:x}, stub 0x{stub_at:x}: {what}",
+				      file=sys.stderr)
+			problems += 1
+		elif told:
+			print("verify: an exception finds in a stub what it found in "
+			      "place: " + ", ".join(f"{count:,} {what}" for what, count
+			                            in sorted(told.items())))
 	# **Every call in the stub section is a swallowed one, and this counts
 	# them rather than forbidding them.** The first version of this check
 	# asserted that no stub contains a call at all, which is a stronger

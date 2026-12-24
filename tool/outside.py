@@ -289,7 +289,7 @@ def split_refused(instructions, found, known, entries=None):
 	an entry and is judged by the same strict conditions. Without `entries`
 	every known address cuts, as before. Finding 338.
 	"""
-	out = []
+	out, whole = [], []
 	sources = jump_sources(instructions) if entries is not None else {}
 	order = [address for address, _e, _m, _o in instructions]
 	rows = {address: (encoding, mnemonic)
@@ -306,7 +306,7 @@ def split_refused(instructions, found, known, entries=None):
 			encoding, mnemonic = rows[address]
 			if piece is not None and address in known and address != piece[0] \
 					and cuts(address, chunk, entries, sources):
-				out.append(piece)
+				whole.append(piece)
 				piece = None
 			if piece is None:
 				piece = [address, address, 0, 0, 0, "", True]
@@ -320,8 +320,50 @@ def split_refused(instructions, found, known, entries=None):
 				piece[4] += 1
 			i += 1
 		if piece is not None:
-			out.append(piece)
+			whole.append(piece)
+	for piece in whole:
+		out += [piece] if classify(piece, known)[1] \
+			else split_at_nops(piece, order, rows, place)
 	return out
+
+
+def split_at_nops(piece, order, rows, place):
+	"""A refused piece as two, where a transfer has only `nop`s between it
+	and an address functions are aligned to.
+
+	clang pads with long `nop`s where MSVC writes `int3`, so nothing cut a
+	leaf from what came after it, unless that was entered as well. Only for
+	a piece refused as it was: a block of a function is aligned like this
+	too, and one already admitted is not to lose its end. Finding 423.
+	"""
+	last, padded = "", False
+	for i in range(place[piece[0]], len(order)):
+		address = order[i]
+		if address >= piece[1]:
+			break
+		encoding, mnemonic = rows[address]
+		if padded and address % 16 == 0 and last in TERMINATORS:
+			return [[*span, *tally(order, rows, place, *span), True]
+			        for span in ((piece[0], address), (address, piece[1]))]
+		padded = pads(encoding, mnemonic)
+		if not padded:
+			last = mnemonic
+	return [piece]
+
+
+def tally(order, rows, place, first, end):
+	"""What `chunks` counts of the instructions from `first` to `end`."""
+	count, vex, bad, last = 0, 0, 0, ""
+	for i in range(place[first], len(order)):
+		if order[i] >= end:
+			break
+		encoding, mnemonic = rows[order[i]]
+		count += 1
+		vex += encoding[:1] in (b"\xc4", b"\xc5")
+		bad += mnemonic == "(bad)"
+		if not pads(encoding, mnemonic):
+			last = mnemonic
+	return count, vex, bad, last
 
 
 def cuts(address, chunk, entries, sources):
@@ -424,6 +466,23 @@ def control():
 				f"0x100c the piece from 0x1000 was "
 				f"{'accepted' if got else 'refused'}. No result below "
 				f"means anything.")
+	# **clang's padding ends a refused piece**: `ret`, a long `nop` to 0x1010,
+	# and code nothing enters that runs off. Without the alignment it is
+	# one function's block and not two functions. Finding 423.
+	for size, want in ((13, True), (11, False)):
+		rows = [(0x1000, b"\xc5\xfa\x58", "vaddss", ""),
+		        (0x1002, b"\xc3", "ret", ""),
+		        (0x1003, b"\x0f\x1f" + bytes(size - 2), "nopl", ""),
+		        (0x1003 + size, b"\x51", "push", "%rcx")]
+		got = any(piece[0] == 0x1000 and classify(piece, {0x1000})[1]
+		          for piece in split_refused(
+			          rows, [[0x1000, 0x1004 + size, 4, 1, 0, "push"]],
+			          {0x1000}, {0x1000}))
+		if got is not want:
+			raise SystemExit(
+				f"outside.py: the control failed -- a `ret` and {size} bytes "
+				f"of `nop` were {'a' if got else 'no'} function's end. No "
+				f"result below means anything.")
 	# **A resolved switch table ends a chunk like padding**: the case
 	# `vmovss; ret` followed by its table must be accepted when the table's
 	# rows are named as data, and refused when they are not. Finding 338.

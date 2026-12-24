@@ -278,7 +278,7 @@ def cxx_targets(data, base, text, carried):
 					ok = False
 					break
 				if struct.unpack_from("<I", data, where)[0] & ~3 \
-						== 0x19930520:
+						== FUNCINFO3:
 					read = funcinfo3(data, where)
 				else:
 					read = funcinfo4(data, where, begin)
@@ -293,6 +293,159 @@ def cxx_targets(data, base, text, carried):
 			found |= {base + rva for rva in names}
 			vouched |= {begin for begin, _at in users}
 	return found, vouched
+
+
+def read_leb(data, at, signed=False):
+	"""A DWARF LEB128 number at `at`: (value, next offset)."""
+	value, shift = 0, 0
+	while True:
+		byte = data[at]
+		value |= (byte & 0x7F) << shift
+		at, shift = at + 1, shift + 7
+		if byte < 0x80:
+			break
+	if signed and byte & 0x40:
+		value -= 1 << shift
+	return value, at
+
+
+# A `FuncInfo`'s magic, but for its last two bits.
+FUNCINFO3 = 0x19930520
+# Encodings of a pointer in gcc's table: eight bytes as they are, or four,
+# signed, from where they stand. `INDIRECT` is an address of the address.
+LSDA_OMIT, LSDA_ABSOLUTE, LSDA_FROM_HERE = 0xFF, 0x00, 0x1B
+LSDA_INDIRECT = 0x80
+LSDA_ULEB = 0x01
+
+
+def gcc_table(data, at, begin, end, base):
+	"""gcc's and clang's exception table of one function, or None.
+
+	`at` is its file offset, and `begin` and `end` the function's RVAs.
+	Returns `(sites, actions, types)`: each site `(begin, end, pad, action)`
+	with RVAs, `pad` 0 where nothing is caught; `actions` the file offset of
+	the action table; and `types` the encoding of the type table and the
+	offset it is counted from, which is None where there is none.
+
+	**Nothing marks the table**, so it is one only where every part of it is
+	as it must be: known encodings, the sites in order and inside the
+	function, and every pad inside it too. Finding 423.
+	"""
+	try:
+		first = data[at]
+		here, start = at + 1, begin
+		if first == LSDA_ABSOLUTE:
+			start = struct.unpack_from("<Q", data, here)[0] - base
+			here += 8
+		elif first != LSDA_OMIT:
+			return None
+		if not begin <= start < end:
+			return None
+		encoding, here = data[here], here + 1
+		types = None
+		if encoding != LSDA_OMIT:
+			if encoding & ~LSDA_INDIRECT not in (LSDA_ABSOLUTE,
+			                                     LSDA_FROM_HERE):
+				return None
+			offset, here = read_leb(data, here)
+			types = encoding, here + offset
+		if data[here] != LSDA_ULEB:
+			return None
+		length, here = read_leb(data, here + 1)
+		actions, sites, last = here + length, [], begin
+		if types is not None and types[1] < actions:
+			return None
+		while here < actions:
+			low, here = read_leb(data, here)
+			size, here = read_leb(data, here)
+			pad, here = read_leb(data, here)
+			action, here = read_leb(data, here)
+			low += begin
+			if low < last or low + size > end \
+					or pad and not begin <= start + pad < end:
+				return None
+			last = low + size
+			sites.append((low, last, start + pad if pad else 0, action))
+	except (struct.error, IndexError):
+		return None
+	return (sites, actions, types) if here == actions else None
+
+
+def gcc_tables(data, base):
+	"""{function's begin: (offset of its table, `gcc_table`)}, for the
+	handlers every one of whose functions has such a table."""
+	users, refused = {}, set()
+	for begin, end, unwind in pe_image.functions(data):
+		at, info = pe_image.unwind_info(data, unwind)
+		if info is None or info.flags & 0x4 or not info.flags & 0x3:
+			continue
+		after = at + info.tail_offset
+		if after + 4 > len(data):
+			continue
+		handler = struct.unpack_from("<I", data, after)[0]
+		if handler in refused:
+			continue
+		table = gcc_table(data, after + 4, begin, end, base)
+		if table is None:
+			refused.add(handler)
+		else:
+			users.setdefault(handler, {})[begin] = after + 4, table
+	return {begin: held for handler, functions in users.items()
+	        if handler not in refused for begin, held in functions.items()}
+
+
+def gcc_targets(data, base):
+	"""The landing pads of gcc's and clang's functions.
+
+	**The unwinder enters them and nothing else in the image names one**:
+	not a branch, not a relocation, since the table counts them from the
+	function. A window could swallow one. Finding 423.
+	"""
+	return {base + pad for _at, (sites, _actions, _types)
+	        in gcc_tables(data, base).values()
+	        for _low, _high, pad, _action in sites if pad}
+
+
+def handled(data):
+	"""`(begin, end, unwind rva, file offset of the block, of the handler's
+	data)` for every function with a handler and no chain."""
+	for begin, end, unwind in pe_image.functions(data):
+		at, info = pe_image.unwind_info(data, unwind)
+		if info is None or info.flags & 0x4 or not info.flags & 0x3:
+			continue
+		after = at + info.tail_offset + 4
+		if after + 4 <= len(data):
+			yield begin, end, unwind, at, after
+
+
+def vouched_cxx(data):
+	"""The functions `cxx_targets` says a C++ handler handles, by begin."""
+	sections, base = sections_of(data)
+	carried = {begin: (struct.unpack_from("<I", data, after - 4)[0], after)
+	           for begin, _end, _unwind, _at, after in handled(data)}
+	return cxx_targets(data, base, sections[".text"], carried)[1]
+
+
+def scope_tables(data):
+	"""{function's begin: (offset, [(begin, end, handler, jump target)])}
+	for each that `scope_targets` reads."""
+	sections, base = sections_of(data)
+	text, out = sections[".text"], {}
+	for begin, _end, _unwind, _at, after in handled(data):
+		if scope_targets(data, after, base, text):
+			count = struct.unpack_from("<I", data, after)[0]
+			out[begin] = after, [
+				struct.unpack_from("<IIII", data, after + 4 + 16 * i)
+				for i in range(count)]
+	return out
+
+
+def scope_edges(data):
+	"""Where a `__try` begins and ends: a stub is inside one or it is not,
+	so no window goes across. Finding 423."""
+	base = pe_image.headers(data).image_base
+	return {base + edge for _at, scopes in scope_tables(data).values()
+	        for scope in scopes for edge in scope[:2]}
 
 
 def scope_targets(data, at, base, text):
@@ -380,6 +533,8 @@ def collect(path):
 		"pdata (chained fragments)": chained,
 		"xdata (EH handlers)": handlers,
 		"xdata (C++ EH)": cxx,
+		"xdata (landing pads)": gcc_targets(data, base),
+		"xdata (__try edges)": scope_edges(data),
 	}
 
 

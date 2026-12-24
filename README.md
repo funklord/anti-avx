@@ -107,8 +107,12 @@ Eigen built for Haswell, have been run on Windows 11 as well as wine;
 inside rewritten code included, on any Windows machine. Release builds
 nobody here compiled -- llama.cpp's MSVC and clang DLLs, Stockfish 17,
 rav1e and Leela Chess Zero -- are rewritten and pass the verifier,
-which they first did not; they have not been run yet. A structural verifier re-derives every detour from the finished
-image.
+which they first did not; they have not been run yet. And random C and C++
+programs, over two thousand so far, that pass 256-bit values through calls,
+pointers, loops and switches, and throw exceptions between them, are
+compiled by clang and gcc, rewritten, and must print what the same source
+prints with AVX2 under qemu. A structural verifier re-derives every detour
+from the finished image.
 
 **What it does not do.** FMA becomes a multiply and an add, which rounds
 twice where the hardware rounds once (421 sites in Starfield). `--fma=exact`
@@ -323,6 +327,7 @@ make check-claim  a program that refuses to start without AVX2
 make check-newer  VEX newer than AVX2, which is left where it is
 make check-upper  upper halves cleared before a loop or a call
 make check-random random programs passing 256-bit values, against qemu
+make check-thrown exceptions through stubs, under each handler there is
 make check-blocks every straight run of the game against its rewrite
 make check-fma    --fma=exact against the original FMA, run under qemu
 make hooks        install the commit-msg hook into .git/hooks

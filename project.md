@@ -14190,6 +14190,47 @@ number that is easy to compute is not thereby the number the claim needs.
 **`make check` was green throughout.** Nothing in the suite exercises a borrowing run with a
 clashing passenger, which is why the fixture had to come from outside it.
 
+### Finding 423 -- exceptions through a stub, under the handlers that were left
+
+**A C++ program built by gcc or clang ended in `terminate` where it should have caught.** A
+call that a stub takes along returns into the stub, and what a handler does with a frame it
+looks up by that address. Finding 380 saw to `__CxxFrameHandler4`, the one Starfield has under
+such calls; `apply` counted the rest as "another handler handles" and went on. Random programs
+that throw (seeds from 30000) found it with the third.
+
+- **gcc's personality** looks in the function's table by the distance from the begin of the
+  `.pdata` record that holds the address, and calls `terminate` for what it does not find. A
+  stub's record with a call in it gets a table of its own, `pad_segments`.
+- **`__CxxFrameHandler3`** has one sorted map of addresses for a function and its funclets,
+  and everything past its end is in the last state. The map is copied with the stubs' calls
+  behind, `map_segments`.
+- **`__C_specific_handler`** asks which `__try` holds the address, a fault's as well as a
+  call's. A stub's record gets the scopes around its site, `scope_segments`, and no window goes
+  across the edge of one.
+- **`__CxxFrameHandler4` behind `__GSHandlerCheck_EH4`, or linked in**, is known by its data
+  now and not by the name it is imported under.
+
+**A landing pad was not known to be a target.** The table is the only thing that names one, so
+a window could have swallowed it. Nothing marks a table as gcc's: a handler counts only if the
+data of every function it handles reads as one to the last byte (`targets.gcc_tables`).
+
+**`verify` asks for it** (`tool/handler_check.py`): it reads the finished image as each handler
+does, for every call in a stub and every stub inside a `__try`, and the original the same way.
+With the tables left out it refuses each of the images `check-thrown` builds, by gcc, clang,
+clang for Microsoft's C++, and `__try`; gcc's then prints three wrong lines, and the C++ of the
+other two six. Not read there: `__CxxFrameHandler4`, which `ehstate` has.
+
+What else those programs had:
+
+- clang pads with long `nop`s where MSVC writes `int3`, so a leaf outside `.pdata` ran on into
+  what followed it and was refused; such a piece is tried again, cut at the padding;
+- `verify` refused a register lent after a shift's `xchg` had put it back (421);
+- Microsoft's C++ evaluates arguments from the right, so those programs are written not to
+  show it. That was the generator's fault, and looked like the rewriter's.
+
+**Left: a short site between two others' windows, two in 300** (30039, 30109), as in 422. To
+take the window in front shorter was tried and helped none: it holds a target of its own.
+
 ### Finding 422 -- a register given back from another frame
 
 **A stub saved xmm6 and xmm7 at `(%rsp)`, took the program's `add $0x158,%rsp` along, and gave
