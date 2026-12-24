@@ -29,7 +29,7 @@ Each objection is specific, and each has an answer in this tree:
   only the stub's entry is patched into the original code.
 - **Jump offsets and jump tables.** Every branch target is recovered from
   the image itself -- relocations, `.pdata`, unwind data, SEH scope tables
-  and 1,821 switch tables -- and nothing a branch can land on is
+  and 1,877 switch tables -- and nothing a branch can land on is
   overwritten.
 - **"Crashes on launch."** The rewritten game is played through Steam
   under Proton on a Xeon X5675, where the unmodified one dies in four
@@ -121,29 +121,29 @@ does, at the price of a call per element. A Steam executable has to be unpacked 
 first, because its DRM section disassembles as code that is not there.
 Only `.text` is rewritten; AVX code in another executable section, which
 no game measured has, is named in a warning.
-The tool takes the binary as an argument and reads the PE headers,
-`.pdata` and relocations, so a game update means a fresh unpack and a
-rebuild. A new build can contain shapes of code no earlier one had, and
-each of those is new work for the rewriter. And a stub that needs a
-scratch register can borrow sixteen bytes of stack for a few
-instructions, and the lowering for what SSE cannot express borrows 232: a
-memory fault inside that span reaches a handler in the same function with
-the frame that much off. No call runs there, so a C++ throw is not
-affected. The filter of a `__try` may repair a fault and go on where it was;
-a handler given to `AddVectoredExceptionHandler` that does so must not use
-256-bit code, or the upper halves it leaves are the program's. Legacy SSE faults on a 16-byte memory operand that is not
-16-byte aligned, where VEX did not care, so the rewrite loads the
-program's data first wherever it would otherwise name it that way, and
-the verifier refuses an image where it does not. The operands left are
-the rewrite's own per-thread slots, aligned because the rewrite declares
-the alignment in the image's TLS directory, which wine and Windows 11
-both honour. The result is for a CPU
-without AVX and is not meant to be run on a newer one: code for AVX-512
-and the like is left as it is, the AVX2 code beside it is not, and a CPU
-that passes the program's own test for it would run the mixture. And
-where the default FMA lowering has
-one spare register, its product of two NaNs can carry the other NaN's
-payload than the hardware's.
+The tool takes the binary as an argument and reads the PE headers, `.pdata`
+and relocations, so a game update means a fresh unpack and a rebuild. A new
+build can contain shapes of code no earlier one had, and each of those is
+new work for the rewriter. A memory fault inside a stub reaches a `__try`
+as it would have, but not always a C++ `catch (...)` built with `/EHa` to
+take faults, which none of some 100,000 functions measured is; a C++ throw
+is not affected. The filter of a `__try` may repair a fault and go on where
+it was; a handler given to `AddVectoredExceptionHandler` that does so must
+not use 256-bit code, or the program goes on with the handler's upper
+halves. A function that hands a 256-bit value to another module in a
+register, which none of some 100,000 calls between modules measured does,
+hands over its lower half. Legacy SSE faults on a 16-byte memory operand
+that is not 16-byte aligned, where VEX did not care, so the rewrite loads
+the program's data first wherever it would otherwise name it that way, and
+the verifier refuses an image where it does not. The operands left are the
+rewrite's own per-thread slots, aligned because the rewrite declares the
+alignment in the image's TLS directory, which wine and Windows 11 both
+honour. The result is for a CPU without AVX and is not meant to be run on a
+newer one: code for AVX-512 and the like is left as it is, the AVX2 code
+beside it is not, and a CPU that passes the program's own test for it would
+run the mixture. And where the default FMA lowering has one spare register,
+its product of two NaNs can carry the other NaN's payload than the
+hardware's.
 
 Read [`project.md`](project.md). It is the authoritative record of intent
 and wins over the code, and its "Picking this up again" section is written
