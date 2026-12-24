@@ -324,7 +324,27 @@ def split_refused(instructions, found, known, entries=None):
 	for piece in whole:
 		out += [piece] if classify(piece, known)[1] \
 			else split_at_nops(piece, order, rows, place)
-	return out
+	return fall_through(out, known)
+
+
+def fall_through(found, known):
+	"""`found`, with a cut piece that runs into accepted code accepted.
+
+	**Two functions may share a tail**: dav1d's for 16-bit pixels does its own
+	loads and jumps into the middle of the one for 8, which is cut there,
+	and its head then ended at no transfer. What it runs into is code by
+	itself, so the head, entered at its first byte and read without a
+	`(bad)` up to that very byte, is too. They stay two pieces, since
+	something lands between them. Finding 431.
+	"""
+	proven = set()
+	for piece in sorted(found, reverse=True, key=lambda one: one[0]):
+		if piece[0] in known and len(piece) > 6 and not piece[4] \
+				and piece[1] in proven and piece[5] not in TERMINATORS:
+			piece[5] = "falls"
+		if classify(piece, known)[1]:
+			proven.add(piece[0])
+	return found
 
 
 def split_at_nops(piece, order, rows, place):
@@ -390,7 +410,7 @@ def classify(chunk, known):
 	"""
 	_first, _end, _count, _vex, bad, last = chunk[:6]
 	recut = len(chunk) > 6 and chunk[6]
-	terminates = last in TERMINATORS if recut else \
+	terminates = last in TERMINATORS or last == "falls" if recut else \
 		last in TERMINATORS or (last.startswith("j") and last != "(bad)")
 	if bad:
 		return "contains (bad) -- not code", False
@@ -442,9 +462,8 @@ def control():
 				f"means anything.")
 	# **And the cut rule, on the game's own shape**: a setter that jumps
 	# over its store to 0x100c, followed by data the whole chunk refuses
-	# on. The piece from 0x1000 must be admitted when only its own jump
-	# reaches 0x100c, and refused when a jump from outside does. Finding
-	# 338.
+	# on. The piece from 0x1000 must reach over 0x100c when only its own jump
+	# does, and end there when a jump from outside does. Finding 338.
 	rows = [(0x1000, b"\x48\x8b\x51\x08", "mov", "0x8(%rcx),%rdx"),
 	        (0x1004, b"\x75\x06", "jne", "0x100c"),
 	        (0x1006, b"\xc5\xfa\x11\x42\x40\x90", "vmovss", "%xmm0,0x40(%rdx)"),
@@ -452,20 +471,36 @@ def control():
 	        (0x1010, b"\xc3", "ret", ""),
 	        (0x1011, b"\xff", "(bad)", "")]
 	whole = [[0x1000, 0x1012, 6, 1, 1, "(bad)"]]
-	for name, extra, want in (("its own jump alone", [], True),
+	for name, extra, want in (("its own jump alone", [], 0x1011),
 	                          ("a jump from outside", [(0x2000, b"\xeb\x00",
 	                                                    "jmp", "0x100c")],
-	                           False)):
+	                           0x100c)):
 		pieces = split_refused(rows + extra, whole, {0x1000, 0x100c, 0x1011},
 		                       {0x1000, 0x1011})
-		got = any(piece[0] == 0x1000 and classify(piece, {0x1000})[1]
-		          for piece in pieces)
-		if got is not want:
+		got = [piece[1] for piece in pieces if piece[0] == 0x1000
+		       and classify(piece, {0x1000, 0x100c})[1]]
+		if got != [want]:
 			raise SystemExit(
 				f"outside.py: the control failed -- with {name} reaching "
-				f"0x100c the piece from 0x1000 was "
-				f"{'accepted' if got else 'refused'}. No result below "
-				f"means anything.")
+				f"0x100c the pieces from 0x1000 end at "
+				f"{[hex(one) for one in got]}. No result below means "
+				f"anything.")
+	# **And a tail two functions share**: the first runs into it, a second
+	# jumps there, and only where the tail itself is code. Finding 431.
+	for last, want in (("ret", True), ("mov", False)):
+		rows = [(0x1000, b"\xc5\xfa\x58", "vaddss", ""),
+		        (0x1003, b"\xc5\xfa\x58", "vaddss", ""),
+		        (0x1006, b"\xc3", last, ""),
+		        (0x2000, b"\xeb\x00", "jmp", "0x1003")]
+		got = any(piece[0] == 0x1000 and classify(piece, {0x1000, 0x1003})[1]
+		          for piece in split_refused(
+			          rows, [[0x1000, 0x1007, 3, 2, 1, last]],
+			          {0x1000, 0x1003}, {0x1000}))
+		if got is not want:
+			raise SystemExit(
+				f"outside.py: the control failed -- the head of a tail that "
+				f"ends in {last} was {'accepted' if got else 'refused'}. No "
+				f"result below means anything.")
 	# **clang's padding ends a refused piece**: `ret`, a long `nop` to 0x1010,
 	# and code nothing enters that runs off. Without the alignment it is
 	# one function's block and not two functions. Finding 423.

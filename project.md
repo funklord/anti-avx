@@ -14190,6 +14190,17 @@ number that is easy to compute is not thereby the number the claim needs.
 **`make check` was green throughout.** Nothing in the suite exercises a borrowing run with a
 clashing passenger, which is why the fixture had to come from outside it.
 
+### Finding 431 -- a tail two functions share
+
+`rav1e.dll` kept 17 live VEX, the head of dav1d's `cdef_find_dir` for 8-bit pixels. Assembly
+has no `.pdata`, so it is code only where that can be proved: entered at its first byte, no
+`(bad)`, and a transfer at its end. The 16-bit form does its own loads and jumps into the
+middle of this one, which was cut there, and a head that ends in a `vpunpcklbw` has no
+transfer. **What it runs into is a piece proven by itself**, and it is accepted for that now
+(`fall_through`), and `rav1e.dll` keeps no live VEX: 500 of 92,515 are left, all beside AVX-512
+or in code nothing refers to. The two stay apart, since a jump lands between them. The controls
+of `outside.py` hold a head whose tail is not code to refusal.
+
 ### Finding 430 -- a case that cannot happen
 
 MSVC writes a null in a table of RVAs for a case the source says cannot happen. The table
