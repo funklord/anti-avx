@@ -7483,6 +7483,78 @@ val:	.float	1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0
 """)
 
 
+# **The frame taken down inside the window**: the borrow for the `vmovd`
+# asked about the `add` before it, where the frame still stood, and saved a
+# register over the return address. Finding 421.
+PROGRAMS["frametaken"] = (77, """
+	.text
+	.globl _start
+_start:
+	subq	$40, %rsp
+	movl	$1, %eax
+	leaq	5f(%rip), %r11
+	testl	%esp, %esp
+	je	6f
+	call	*%r11
+	vextractf128 $1, %ymm0, %xmm2
+	vcvttss2si %xmm2, %eax		/* 77 + 0 */
+	addq	$40, %rsp
+	ret
+6:	ud2
+	.fill	150, 2, 0xc189		/* mov %eax,%ecx: no padding */
+5:	subq	$40, %rsp
+	vmovups	val(%rip), %ymm0
+	call	7f
+	leaq	8f(%rip), %r10
+	nop
+	jmp	4f
+	.fill	150, 2, 0xc189		/* mov %eax,%ecx: no padding */
+4:	addq	$40, %rsp
+	vmovd	%eax, %xmm0
+	jmp	*%r10
+	.fill	150, 2, 0xc189		/* mov %eax,%ecx: no padding */
+7:	ret
+	.fill	150, 2, 0xc189		/* mov %eax,%ecx: no padding */
+8:	vaddps	val(%rip), %ymm0, %ymm0
+	ret
+	.fill	150, 2, 0xc189		/* mov %eax,%ecx: no padding */
+func_end:
+	.fill	100, 2, 0x0b0f
+	.balign	32, 0xcc
+val:	.float	1.0, 2.0, 3.0, 4.0, 77.0, 6.0, 7.0, 8.0
+""")
+
+
+# **Four bytes between two branch targets**, a target themselves, and only
+# `whole` to do them: nothing to take along on either side. They jump short
+# into the end of a window near by. Finding 421.
+PROGRAMS["targetpair"] = (77, """
+	.text
+	.globl _start
+_start:
+	subq	$40, %rsp
+	vmovups	val(%rip), %ymm0
+	vxorps	%xmm1, %xmm1, %xmm1
+	movl	$1, %ecx
+	testl	%ecx, %ecx
+	jne	2f
+	je	3f
+1:	vaddps	0x0(%rsp), %ymm0, %ymm0
+	vaddps	val(%rip), %ymm0, %ymm0
+	jmp	3f
+2:	vcvtpd2ps %ymm0, %xmm1
+3:	vcvttss2si %xmm1, %eax
+	testl	%ecx, %ecx
+	je	1b
+	addq	$40, %rsp
+	ret
+func_end:
+	.fill	100, 2, 0x0b0f
+	.balign	32, 0xcc
+val:	.double	77.5, 2.0, 3.0, 4.0
+""")
+
+
 PROGRAMS["clearheld"] = (77, """
 	.text
 	.globl _start

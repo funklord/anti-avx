@@ -5,7 +5,7 @@ Every other check has one instruction, one fixture somebody thought of, or a
 program nobody can vary. What went wrong in between was how a value travels:
 back from a call in ymm0, into a `switch` case, through a pointer, past the
 end of a frame. `verify` could not say so, since it asks the same walk.
-Findings 418 and 419.
+Findings 418 to 421.
 
 A program is a few functions of random signatures, each calling the ones
 before it directly and through pointers, with branches, loops, switches and
@@ -34,20 +34,23 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 SECONDS = 120
 LEVELS = ("-O1", "-O2", "-O2", "-O3", "-Os")
-TYPES = {"F": "F", "I": "I", "X": "X", "Y": "Y", "f": "float", "i": "int"}
+TYPES = {"F": "F", "I": "I", "X": "X", "Y": "Y", "f": "float", "i": "int",
+         "l": "L"}
 NOTHING = {"F": "_mm256_setzero_ps()", "I": "_mm256_setzero_si256()",
            "X": "_mm_setzero_ps()", "Y": "_mm_setzero_si128()",
-           "f": "3.0f", "i": "5"}
+           "f": "3.0f", "i": "5", "l": "7ull"}
 ARGUMENT = {"F": "_mm256_loadu_ps(mem+{})",
             "I": "_mm256_cvttps_epi32(_mm256_loadu_ps(mem+{}))",
             "X": "_mm_loadu_ps(mem+{})",
             "Y": "_mm_cvttps_epi32(_mm_loadu_ps(mem+{}))",
-            "f": "mem[{}]", "i": "(int)mem[{}]"}
+            "f": "mem[{}]", "i": "(int)mem[{}]",
+            "l": "big[{}&15]"}
 SHOWN = {"F": "{}", "I": "_mm256_castsi256_ps({})",
          "X": "_mm256_zextps128_ps256({})",
          "Y": "_mm256_zextps128_ps256(_mm_castsi128_ps({}))",
          "f": "_mm256_set1_ps({})",
-         "i": "_mm256_castsi256_ps(_mm256_set1_epi32({}))"}
+         "i": "_mm256_castsi256_ps(_mm256_set1_epi32({}))",
+         "l": "_mm256_castsi256_ps(_mm256_set1_epi64x({}))"}
 # What makes a value of each type: a letter in brackets is a value of that
 # type, `[8]` a number below eight, `[1|2|4]` one of them.
 MADE = {
@@ -134,6 +137,38 @@ MORE = {
 	      "_mm_popcnt_u32([i])", "(_mm_comilt_ss([X],[X])?[i]:[i])",
 	      "_mm_movemask_ps([X])", "(int)((unsigned)[i]*[i])"),
 }
+# **Seeds from `SCALAR` on have the rest an AVX2 baseline licenses**: BMI,
+# LZCNT, MOVBE and F16C, and 64-bit numbers, `l`, so that general registers
+# are as short as vector ones. Finding 421.
+SCALAR = 20000
+WHOLE = {
+	"F": ("_mm256_cvtph_ps([Y])", "_mm256_set1_ps((float)([l]&4095))",
+	      "_mm256_castpd_ps(_mm256_cvtps_pd([X]))"),
+	"I": ("_mm256_set1_epi64x([l])", "_mm256_insert_epi64([I],[l],[4])"),
+	"X": ("_mm_cvtph_ps([Y])", "_mm_cvtsi64_ss([X],[l]&65535)",
+	      "_mm_fmadd_ss([X],_mm_set_ss([f]),[X])"),
+	"Y": ("_mm256_cvtps_ph(fix([F]),[4])", "_mm_cvtsi64_si128([l])",
+	      "_mm_insert_epi64([Y],[l],[2])"),
+	"f": ("(float)([l]&8191)", "__builtin_fmaf([f],[f],[f])"),
+	"i": ("(int)_lzcnt_u32([i])", "(int)_tzcnt_u32([i])",
+	      "(int)_pdep_u32([i],[i])", "(int)_pext_u32([i],[i])",
+	      "(int)_bzhi_u32([i],[i])", "(int)_bextr_u32([i],[32],[32])",
+	      "(int)_blsr_u32([i])", "(int)_blsi_u32([i])",
+	      "(int)_blsmsk_u32([i])", "(int)_andn_u32([i],[i])",
+	      "([i]>>([i]&31))", "([i]<<([i]&31))", "turned([i],[32])",
+	      "swapped([i])", "(int)[l]", "(int)([l]>>32)",
+	      "([l]<[l]?[i]:[i])"),
+	"l": ("(L)_lzcnt_u64([l])", "(L)_tzcnt_u64([l])",
+	      "_pdep_u64([l],[l])", "_pext_u64([l],[l])", "_bzhi_u64([l],[i])",
+	      "_bextr_u64([l],[64],[64])", "_blsr_u64([l])", "_blsi_u64([l])",
+	      "_blsmsk_u64([l])", "_andn_u64([l],[l])", "([l]>>([i]&63))",
+	      "([l]<<([l]&63))", "(L)((long long)[l]>>([i]&63))",
+	      "(L)(((unsigned __int128)[l]*[l])>>64)", "([l]*[l])",
+	      "([l]+[l])", "([l]^[l])", "(L)(long long)[i]",
+	      "(L)_mm256_extract_epi64([I],[4])", "(L)_mm_cvtsi128_si64([Y])",
+	      "([l]>>[64]|1)", "swapped_long([i])",
+	      "([i]&[1|2|4]?[l]:[l])"),
+}
 # What takes a value of each type into a `__m256i` that holds them all. A
 # conversion for the floats: which NaN an addition gives is the operands'
 # order, which is the compiler's, and converted they are all one number.
@@ -141,7 +176,8 @@ TAKEN = {"F": "_mm256_cvttps_epi32({})", "I": "{}",
          "X": "_mm256_cvttps_epi32(_mm256_zextps128_ps256({}))",
          "Y": "_mm256_zextsi128_si256({})",
          "f": "_mm256_cvttps_epi32(_mm256_set1_ps({}))",
-         "i": "_mm256_set1_epi32({})"}
+         "i": "_mm256_set1_epi32({})",
+         "l": "_mm256_set1_epi64x({})"}
 HEAD = """#include <immintrin.h>
 #include <stdio.h>
 #ifdef _WIN32
@@ -170,6 +206,24 @@ N static void show(F v)
 	puts("");
 }
 """
+# What the seeds from `SCALAR` on have before their functions.
+NUMBERS = """typedef unsigned long long L;
+static L big[16];
+static unsigned small[16];
+static inline int turned(unsigned a, int n)
+{
+	return (int)(a << (n & 31) | a >> (-n & 31));
+}
+static inline int swapped(unsigned a)
+{
+	small[a & 15] = __builtin_bswap32(a);
+	return (int)__builtin_bswap32(small[(a >> 4) & 15]);
+}
+static inline L swapped_long(int a)
+{
+	return __builtin_bswap64(big[a & 15]);
+}
+"""
 
 
 class Program:
@@ -180,8 +234,12 @@ class Program:
 		self.wider = seed >= WIDER
 		self.made = {kind: MADE[kind] + (MORE[kind] if self.wider else ())
 		             for kind in MADE}
+		self.scalar = seed >= SCALAR
+		if self.scalar:
+			self.made = {kind: self.made.get(kind, ()) + WHOLE[kind]
+			             for kind in WHOLE}
 		self.signatures = []
-		parts = [HEAD]
+		parts = [HEAD, NUMBERS] if self.scalar else [HEAD]
 		for _ in range(self.random.randrange(5, 11)):
 			parts.append(self.function())
 		parts.append(self.main())
@@ -215,12 +273,13 @@ class Program:
 
 	def function(self):
 		pick, k = self.random, len(self.signatures)
-		result = pick.choice("FFFFIIXYfi")
-		given = [pick.choice("FFFIIXYfi") for _ in range(pick.randrange(1, 5))]
+		result = pick.choice("FFFFIIXYfi" + "ll" * self.scalar)
+		given = [pick.choice("FFFIIXYfi" + "ll" * self.scalar)
+		         for _ in range(pick.randrange(1, 5))]
 		known = [(f"a{i}", one) for i, one in enumerate(given)]
 		lines = []
 		for i in range(pick.randrange(2, 12 if self.wider else 6)):
-			kind = pick.choice("FFFIIXYfi")
+			kind = pick.choice("FFFIIXYfi" + "lli" * self.scalar)
 			lines.append(f"{TYPES[kind]} v{i} = "
 			             f"{self.value(kind, known, 2)};")
 			known.append((f"v{i}", kind))
@@ -278,6 +337,10 @@ class Program:
 	def main(self):
 		lines = ["for (int i = 0; i < 256; i++)",
 		         "\tmem[i] = (float)((i * 37) % 101 - 40);"]
+		if self.scalar:
+			lines += ["for (int i = 0; i < 16; i++)",
+			          "\tbig[i] = 0x9e3779b97f4a7c15ull * i ^ (L)i << 60,"
+			          " small[i] = 0x9e3779b9u * i;"]
 		for _ in range(3):
 			for k, (result, given) in enumerate(self.signatures):
 				call = ",".join(ARGUMENT[one].format(self.random.randrange(100))
@@ -308,6 +371,8 @@ def judge(seed, where):
 	if seed >= WIDER:
 		flags += ["-mfma", "-mpopcnt", "-fwrapv"]
 		exact = ["--fma=exact"]
+	if seed >= SCALAR:
+		flags += ["-mbmi", "-mbmi2", "-mlzcnt", "-mmovbe", "-mf16c"]
 	linux = "clang" if seed % 4 else "gcc"
 	if seed % 4:
 		windows = ["clang", "--target=x86_64-w64-mingw32",

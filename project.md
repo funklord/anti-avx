@@ -14190,6 +14190,35 @@ number that is easy to compute is not thereby the number the claim needs.
 **`make check` was green throughout.** Nothing in the suite exercises a borrowing run with a
 clashing passenger, which is why the fixture had to come from outside it.
 
+### Finding 421 -- random programs with the rest of an AVX2 baseline
+
+**Seeds from 20000 have BMI, LZCNT, MOVBE and F16C, and 64-bit numbers**, so that general
+registers run as short as vector ones; no random program had held any of them. With 500 more of
+the seeds from 10000:
+
+| what was wrong | what it did |
+|---|---|
+| a borrow for a window that takes the frame down itself, `add $0x78,%rsp; vzeroupper` | a register saved over the return address: a crash, and `verify` had passed it |
+| four bytes between two branch targets, a target themselves, that only `whole` can do | the site left |
+| a short jump's slot in a window's padding, where another stub had taken the jump in | half a `nop`; `verify` refused the image |
+| `verify`: a register the window read first and the stub borrowed after | a right image refused |
+| `verify`: a block's pointer forgotten behind the loop that stands for `pext` | a right image refused |
+
+**The first is Finding 419's once more**: `frame_down` was right, and `window_borrow` asked it
+about the window's first instruction alone. So `verify` asks the finished stub now
+(`writes_over_return`): once the frame is down, or the stub has taken it down, nothing but the
+program itself may write the eight bytes at `(%rsp)`. Starfield has no such stub.
+
+**A register is the stub's from where the program is done with it** (`gprs_done`,
+`only_a_pointer`): dead behind the last instruction to name it, and in the stub, from its first
+load on, nothing but a pointer. The collector had it so already.
+
+**A site with nothing to take along on either side** jumps short into the end of a window near
+by, as others do since Finding 412; what `whole` does was never offered there.
+
+`check-pe`: `frametaken`, `targetpair`, each failing before. `check-random` runs eighty of the
+new seeds.
+
 ### Finding 420 -- operands nobody had counted as read
 
 **The random programs got a wider vocabulary**, 117 operations for 38, FMA and

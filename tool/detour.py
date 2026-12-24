@@ -4165,6 +4165,43 @@ def window_gpr_free(home, start, window):
 	return free if free is not None else frozenset()
 
 
+def gprs_done(home, start, window):
+	"""{register: whether unseen}: those a window reads and is done with.
+
+	Unseen is as the base of an operand, or without being named at all: a
+	read `only_a_pointer` could not tell from the stub's own.
+
+	Past the last instruction to name it such a register is dead, so what
+	the stub does from there on may have it. `window_gpr_free` says no,
+	which is right for one that needs it throughout. Finding 421.
+	"""
+	if home is None:
+		return {}
+	state = home[3]
+	plain = state["plain"]
+	at = bisect.bisect_left(plain, (start,))
+	done = {}
+	while at < len(plain) and plain[at][0] < start + window:
+		address, _encoding, mnemonic, operands = plain[at][:4]
+		gpr_free_at(home, address)	# which fills the cache
+		i = bisect.bisect_right(home[0], address) - 1
+		first, last, live = state["gpr_cache"].get(i, (0, 0, ()))
+		if not first <= at < last:
+			return {}
+		hidden = gprs_implicit(mnemonic, operands)
+		named = gprs_named(operands or "") | hidden
+		based = hidden | {name for held in re.findall(r"\([^)]*\)", operands or "")
+		                  for name in gprs_named(held)}
+		for name in named & set(VOLATILE_GPRS):
+			done[name] = done.get(name, False) or name in based
+		done = {name: base for name, base in done.items()
+		        if name not in live[at] or name in named}
+		at += 1
+	# Dead behind the last to name it, and so behind the window.
+	return {GPR_NUMBERS[name]: base for name, base in done.items()
+	        if name not in live[at - 1]}
+
+
 def window_borrow(home, start, window):
 	"""`borrow_offset` for a whole window, or None if it is not one number.
 
@@ -4176,12 +4213,23 @@ def window_borrow(home, start, window):
 	somewhere the save never wrote. Finding 130.
 	"""
 	offset = borrow_offset(home, start)
-	if offset in (None, 0):
+	if offset is None:
 		return offset
 	starts, ranges, _usable, state = home
 	i = bisect.bisect_right(starts, start) - 1
-	seen = shadow_depths(home, i)[0]
 	plain = state["plain"]
+	if offset == 0:
+		# **Not where the window takes the frame down itself**: behind its
+		# `add $0x78,%rsp` that is the return address. Finding 421.
+		down = frame_down(home, i)
+		for position in range(bisect.bisect_left(plain, (start,)), len(plain)):
+			address = plain[position][0]
+			if address >= start + window:
+				break
+			if address in down:
+				return None
+		return offset
+	seen = shadow_depths(home, i)[0]
 	here = seen.get(start)
 	for position in range(bisect.bisect_left(plain, (start,)), len(plain)):
 		address = plain[position][0]
@@ -6092,7 +6140,7 @@ def falls_into(mnemonic, operands, start, window):
 
 
 def whole_candidate(instructions, plain, index, ranges, tls, blocked, scope,
-                    more=0):
+                    more=0, lone=False):
 	"""A site for `whole.lower`, or None.
 
 	The last resort of `--shadow-regs=all`: what no other strategy takes,
@@ -6100,7 +6148,8 @@ def whole_candidate(instructions, plain, index, ranges, tls, blocked, scope,
 	nothing else, so it can only be refused for where the site stands: one
 	of four bytes takes a neighbour along, the next or the one before, and
 	where the neighbour is another such site does both in one frame. `more`
-	asks for that many of the sites after it in the same window.
+	asks for that many of the sites after it in the same window, and `lone`
+	for the site by itself however short, to be reached by a short jump.
 	"""
 	address, encoding, mnemonic, operands, _comment = instructions[index]
 	if SHADOW_REGS_RULE != SHADOW_REGS_ALL or tls is None \
@@ -6123,6 +6172,9 @@ def whole_candidate(instructions, plain, index, ranges, tls, blocked, scope,
 		members = [member(position) for position in positions]
 		return (start, encoding, operands, mnemonic, window, displaced, None,
 		        preceding, ("whole", tls, members))
+	if lone:
+		return made(address, len(encoding), [], [], [index]) \
+			if inplace.covered_by(ranges, address, len(encoding)) else None
 	if more:
 		run = range(index, index + more + 1)
 		last = instructions[run[-1]]
@@ -16334,6 +16386,18 @@ def collect(binary, listing, context=None):
 			rescued.append(address)
 			skipped[reason] -= 1
 			candidates.append(found)
+		elif address not in LATE_SEATS and not in_island(islands, address):
+			# **A branch target with another right behind it** has nothing
+			# to take along. It may still jump short into the end of a
+			# window placed near it. Finding 421.
+			found = whole_candidate(
+				instructions, plain, by_address[address], ranges,
+				tls_slot_offset, blocked, scope, lone=True)
+			if found is not None:
+				LATE_SEATS[address] = found
+				if flags_dead_after(instructions, by_address,
+				                    by_address[address]):
+					FLAGS_DEAD.add(address)
 	for address in rescued:
 		del declined[address]
 	if rescued:
@@ -19072,6 +19136,28 @@ def switch_selftest():
 	it -- a defect only a forty-minute build could have found. Finding 177.
 	"""
 	failures = 0
+	# A borrow behind the stub's own `add`, one below it, the program's own
+	# store there, and one while the frame stands.
+	taken = [(1, "add    $0x78,%rsp"), (2, "mov    %r11,0x0(%rsp)")]
+	below = [taken[0], (2, "lea    -0xe8(%rsp),%rsp"),
+	         (3, "movups %xmm6,0x10(%rsp)"), (4, "lea    0xe8(%rsp),%rsp")]
+	for rows, down, theirs, want in (
+			(taken, False, set(), 2), (below, False, set(), None),
+			(taken, False, {"0x0(%rsp)"}, None),
+			(taken[1:], False, set(), None), (taken[1:], True, set(), 2)):
+		got = writes_over_return(rows, down, theirs)
+		if got != want:
+			failures += 1
+			print(f"selftest: writes_over_return gave {got}, want {want}",
+			      file=sys.stderr)
+	# A register read, then lent; and read once more after that.
+	lent = [(1, "bsr    %eax,%edi"), (2, "mov    %gs:0x58,%rax"),
+	        (3, "mov    0x5a5a5a5a(%rax),%rax"), (4, "movups %xmm0,0x10(%rax)")]
+	for rows, want in ((lent, True), (lent + [(5, "bsr    %eax,%ecx")], False)):
+		if only_a_pointer(rows, 0) != want:
+			failures += 1
+			print(f"selftest: only_a_pointer is not {want} of {rows[-1][1]}",
+			      file=sys.stderr)
 	# Two functions that jump through a register, one with a block nothing
 	# reaches behind it, past the padding; and one with only the block.
 	rows = [(0x10, b"", "jmp", "*%rdx"), (0x12, b"", "nopl", "0x0(%rax)"),
@@ -22855,12 +22941,18 @@ def apply_all(binary, listing, output):
 		# nop's last bytes behind it: the sweep read them as the start of
 		# an instruction and lost 18 boundaries past the window, one of
 		# them a branch target. Finding 353.
-		slots = sorted(HAMMOCK_FORWARD.get(site, {}))
-		if slots:
-			tail = slots[-1] + 5
-			there = raddr + (tail - vaddr)
-			data[there:offset + window] = inplace.nop_padding(
-				site + window - tail)
+		#
+		# Only a slot that gets its jump counts: where a stub carries the
+		# one that was to use it, the five bytes are padding like the rest.
+		# Finding 421.
+		at = site + 5
+		for slot in sorted({
+				slot for one, (_to, _size, slot) in reaimed_jumps(site).items()
+				if slot is not None and (site, one) not in STUB_REAIMED}
+				) + [site + window]:
+			there = raddr + (at - vaddr)
+			data[there:there + slot - at] = inplace.nop_padding(slot - at)
+			at = slot + 5
 		for one, (target, length, slot) in reaimed_jumps(site).items():
 			if (site, one) in STUB_REAIMED:
 				continue	# re-aimed in the stub that holds it. Finding 374.
@@ -23249,8 +23341,10 @@ for _name, _number in GPR_NUMBERS.items():
 
 
 def stub_gpr_problems(text, placed, home, base, size,
-                      instructions, gaps=()):
+                      instructions, gaps=(), over=None):
 	"""Registers a stub clobbers that the site was still using.
+
+	`over`, a list, is given what `writes_over_return` finds as well.
 
 	**The one class every other check in this file is blind to.** `verify`
 	reads decoding, VEX survival, stale upper halves and structure; none of
@@ -23405,11 +23499,102 @@ def stub_gpr_problems(text, placed, home, base, size,
 				theirs |= {0, 1, 2, 3}
 			elif mnemonic == "xgetbv":
 				theirs |= {0, 2}
+		if over is not None and home is not None:
+			i = bisect.bisect_right(home[0], site) - 1
+			inside = i >= 0 and site < home[1][i][1]
+			own = set()
+			for address in sites[lo_o:hi_o]:
+				last = (rows_by_site[address][1] or "").split("#")[0]
+				last = last.strip().rsplit(",", 1)[-1]
+				held = STUB_RSP_STORE.match("%x," + last)
+				if held:
+					where = int(held.group(1) or "0", 16)
+					own |= {last, f"0x{where + 16:x}(%rsp)"}
+			at = writes_over_return(
+				rows[lo:hi], inside and site in frame_down(home, i), own)
+			if at is not None:
+				over.append((site, stub_at, at))
 		dead = set(window_gpr_free(home, site, window))
 		loose = written - preserved - dead - theirs
 		if loose:
+			done = gprs_done(home, site, window)
+			loose = {number for number in loose
+			         if done.get(number, True)
+			         or not only_a_pointer(rows[lo:hi], number)}
+		if loose:
 			problems.append((site, stub_at, sorted(loose)))
 	return problems
+
+
+STUB_RSP_STEP = re.compile(r"^\$(-?0x[0-9a-f]+),%rsp$")
+STUB_RSP_LEA = re.compile(r"^(-?0x[0-9a-f]+)\(%rsp\),%rsp$")
+STUB_RSP_STORE = re.compile(r"^(?:%\w+|\$-?0x[0-9a-f]+),(-?0x[0-9a-f]+)?\(%rsp\)$")
+
+
+def writes_over_return(rows, down, theirs):
+	"""Where a stub writes what its function has at `(%rsp)`, or None.
+
+	`rows` are `(address, text)`, `down` whether the frame is not up at the
+	site, and `theirs` the last operands of the program's own instructions
+	there. **Once the frame is down, or the stub itself takes it down, the
+	eight bytes at `(%rsp)` are a saved register or the return address.** A
+	stub may go below them, and to the caller's shadow above. Read from the
+	finished bytes, because the borrow had asked about the window's first
+	instruction and was made behind its `add $0x78,%rsp`. Pure. Finding 421.
+	"""
+	level, top = 0, 0 if down else None
+	for at, body in rows:
+		mnemonic, _sp, operands = body.partition(" ")
+		operands = operands.split("#")[0].strip()
+		step, lea = STUB_RSP_STEP.match(operands), STUB_RSP_LEA.match(operands)
+		if mnemonic.startswith("push"):
+			level -= 8
+		elif mnemonic.startswith("pop"):
+			level += 8
+		elif step and mnemonic.startswith(("add", "sub")):
+			level += int(step.group(1), 16) * (
+				1 if mnemonic.startswith("add") else -1)
+		elif lea and mnemonic == "lea":
+			level += int(lea.group(1), 16)
+		else:
+			store = STUB_RSP_STORE.match(operands)
+			if store and top is not None \
+					and not mnemonic.startswith(("cmp", "test")) \
+					and operands.rsplit(",", 1)[1] not in theirs:
+				low = level + int(store.group(1) or "0", 16)
+				size = 16 if operands.startswith("%xmm") else 8
+				if low < top + 8 and top < low + size:
+					return at
+			continue
+		if level > (top or 0):
+			top = level
+	return None
+
+
+def only_a_pointer(rows, number):
+	"""Whether a stub, once it writes a register, has it for its block alone.
+
+	`rows` are `(address, text)`. From the first write on, the register may
+	be loaded with the thread's pointers and be the base of an operand;
+	anything else could be the program's own read of it, come too late.
+	Pure. Finding 421.
+	"""
+	begun = False
+	for _at, body in rows:
+		mnemonic, _sp, operands = body.partition(" ")
+		fields = inplace.split_operands(operands.split("#")[0].strip())
+		plain = [GPR_ALIASES.get(one[1:]) for one in fields
+		         if one.startswith("%") and one[1:] in GPR_ALIASES]
+		if number not in plain:
+			continue
+		if mnemonic == "mov" and plain == [number] and len(fields) == 2 \
+				and fields[1].startswith("%r") \
+				and (fields[0].startswith("%gs:") or begun and re.fullmatch(
+					r"(0x[0-9a-f]+)?\(" + fields[1] + r"\)", fields[0])):
+			begun = True
+		elif begun or GPR_ALIASES.get(fields[-1][1:]) == number:
+			return False
+	return begun
 
 
 def covered_starts(original, patched, bounds):
@@ -24456,8 +24641,18 @@ def verify(original, patched, listing=None):
 	# general-purpose register, and Finding 264 shipped through all of them.
 	if stubs is not None and placed:
 		where = pe_image.headers(b).image_base + stubs[0]
+		over = []
 		loose = stub_gpr_problems(done.stdout, placed, home, where,
-		                          stubs[1], instructions, gaps_run)
+		                          stubs[1], instructions, gaps_run, over)
+		if over:
+			print(f"verify: FAILED -- {len(over):,} stub(s) write over a "
+			      f"return address or a saved register", file=sys.stderr)
+			for site, stub_at, at in over[:8]:
+				print(f"    site 0x{site:x}, stub 0x{stub_at:x}, at "
+				      f"0x{at:x}", file=sys.stderr)
+			problems += 1
+		else:
+			print("verify: no stub writes at (%rsp) where the frame is down")
 		if loose:
 			print(f"verify: FAILED -- {len(loose):,} stub(s) clobber a "
 			      f"general-purpose register the site was still using",
@@ -24609,7 +24804,12 @@ def verify(original, patched, listing=None):
 	# based on anything else is the program's memory, which VEX read at
 	# any alignment and legacy SSE faults on, and is a failure. Forgotten at
 	# every `jmp`, where a stub ends. Finding 341's step 2, Finding 388.
+	#
+	# **What a branch further on brings along is not forgotten**: the bit
+	# loops of `scalar.py` end in a `jmp` back, and are left by a branch over
+	# it. Where two ways meet, only what both bring counts. Finding 421.
 	block_regs, program = set(), []
+	brought, ended = {}, False
 	for line in done.stdout.splitlines():
 		parts = line.split("\t")
 		if len(parts) < 3:
@@ -24617,8 +24817,20 @@ def verify(original, patched, listing=None):
 		text = parts[2].strip()
 		mnemonic, _sp, operands = text.partition(" ")
 		operands = operands.split("#")[0].strip()
-		if mnemonic == "jmp":
-			block_regs.clear()
+		if brought:
+			carried = brought.pop(int(parts[0].strip().rstrip(":"), 16), None)
+			if carried is not None:
+				block_regs = carried if ended else block_regs & carried
+				ended = False
+		if mnemonic.startswith("j"):
+			ahead = re.match(r"0x([0-9a-f]+)", operands)
+			ahead = int(ahead.group(1), 16) if ahead else 0
+			if int(parts[0].strip().rstrip(":"), 16) < ahead:
+				brought[ahead] = brought.get(ahead, block_regs) & block_regs
+			if mnemonic == "jmp":
+				block_regs, ended = set(), True
+		elif ended:
+			ended = False
 		target = operands.rsplit(",", 1)[-1].strip() if operands else ""
 		written = GPR_ALIASES.get(target[1:]) \
 			if target.startswith("%") else None
