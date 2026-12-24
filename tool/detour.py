@@ -6090,6 +6090,10 @@ def lower_whole(strategy, at, pool):
 TWO_HELPERS = frozenset(("permquad", "lanereg", "lanereg3", "perm2", "permil", "blendv",
                          "immreg3", "maskgpr"))
 
+# Whether a window of moves with no dead xmm stashes one before it moves
+# its halves through a general-purpose register. Finding 414.
+STASH_FIRST = True
+
 SLOT_LANE_FORMS = ("vextractf128", "vextracti128",
                    "vinsertf128", "vinserti128",
                    "vperm2f128", "vperm2i128",
@@ -10429,12 +10433,37 @@ def unit_candidate(instructions, plain, index, blocked, home,
 	# a set each would hand the same slot out twice. Seeded from the slots
 	# the members already occupy. Finding 267.
 	claimed = {i for i in slots.values() if i < TLS_SLOTS}
+	borrowed_xmm = ()
+	stashed_xmm = ()
+	needy = frozenset(k for k, _p, _r in members) - HELPER_FREE
+	if wants and not helpers and needy and needy <= GPR_MOVABLE \
+			and STASH_FIRST:
+		# **A vector register before a general-purpose one.** A half moved
+		# as two 8-byte stores and read back as one 16-byte load is not
+		# forwarded: the load waits until both have reached the cache, 19
+		# cycles on a Westmere against 5. A volatile xmm the window does
+		# not name costs a store and a load to stash and moves each half
+		# with one of each, so it is never more of them. Finding 414.
+		named = set()
+		for _kind, position, _r in members:
+			named |= set(scratch_finder.xmm_numbers(
+				instructions[position][3] or ""))
+		loose = [n for n in VOLATILE_XMM if n not in named]
+		spare = [i for i in range(TLS_SLOTS) if i not in claimed]
+		rebuilt = block, home_used
+		if len(block) > 3 and block[3] is True:
+			rebuilt = block_off_xmm(block, mover, home, instructions, index,
+			                        address, window, lent, home_used)
+		if loose and spare and rebuilt is not None:
+			block, home_used = rebuilt
+			stashed_xmm = ((loose[0], spare[0]),)
+			claimed.add(spare[0])
+			helpers = (loose[0],)
 	if wants and not helpers:
 		# **A 16-byte move needs no vector register.** Where every member
 		# that wanted a helper is a pure move, a general-purpose register
 		# does the same work in two 8-byte halves. The arithmetic shapes
 		# are not like this and get no second chance here. Finding 251.
-		needy = frozenset(k for k, _p, _r in members) - HELPER_FREE
 		# An arithmetic shape cannot use a general-purpose register at any
 		# price and falls through to the non-volatile borrow below, which
 		# is the only thing left that can serve it.
@@ -10481,8 +10510,6 @@ def unit_candidate(instructions, plain, index, blocked, home,
 	# function's own slot, whatever the borrow left behind. So the blanket
 	# becomes a condition, and `saved_xmm_map` is that condition read from
 	# the same bytes the unwinder will read. Finding 255.
-	borrowed_xmm = ()
-	stashed_xmm = ()
 	if wants and not helpers and mover is None:
 		start = None
 		if home is not None:

@@ -14190,6 +14190,19 @@ number that is easy to compute is not thereby the number the claim needs.
 **`make check` was green throughout.** Nothing in the suite exercises a borrowing run with a
 clashing passenger, which is why the fixture had to come from outside it.
 
+### Finding 414 -- a half moved in two pieces is read back late
+
+**With no dead xmm a window moved each upper half through a general-purpose register**, as two
+8-byte stores (Finding 251), and the reader loads its slot as one of 16. That is not
+forwarded: the load waits until both are in the cache, 18.8 cycles for a move and its use on
+this Westmere against 4.9 with one 16-byte store, 10 with other work in between.
+
+**So a window of moves stashes a volatile xmm it does not name first**, in a scratch slot, and
+the general-purpose register is what is left where there is none. Slots written in halves go
+from 497 to 43 in Stockfish and 2,034 to 92 in ggml, and the stubs get shorter. Stockfish's
+bench took 4.21 s of processor time against 4.34, the median of seven, 3.60 against 3.84 at
+best, the same nodes. **ggml's `mul_mat` did not move**: what costs there is something else.
+
 ### Finding 413 -- three faults a corpus of Haswell builds found
 
 **Bullet, Box2D, LAME, zstd, Opus, QuickJS and Lua, built from Debian's source for Haswell**,
