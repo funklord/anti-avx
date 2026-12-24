@@ -5583,6 +5583,21 @@ vals:	.float	30.0, 40.0, 77.0
 """)
 
 
+# **And with a case that cannot happen between the two**, for which MSVC
+# writes a null: the table was read up to it. Finding 430.
+PROGRAMS["switchhole"] = (77, PROGRAMS["switchfar"][1].replace(
+	"movl	$1, %eax", "movl	$2, %eax").replace(
+	"	.long	case1", "	.long	0\n	.long	case1"))
+
+# The same where one register holds the base throughout, which another
+# reader takes.
+PROGRAMS["switchholenear"] = (77, PROGRAMS["switchhole"][1].replace(
+	"	leaq	here - 0x1000(%rip), %rax\n	addq	%rax, %rcx",
+	"	addq	%rdx, %rcx").replace(
+	"%rcx	/* __ImageBase */", "%rdx").replace(
+	"(%rcx,%rax,4), %ecx", "(%rdx,%rax,4), %ecx"))
+
+
 # **And with its index multiplied beforehand**, as dav1d's assembly does where
 # it reads a second table by the same index: the load has no scale then, and
 # went unread. A window over the second case is the same death. Finding 429.

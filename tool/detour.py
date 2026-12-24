@@ -13485,6 +13485,7 @@ SWITCH_RELATIVE = re.compile(r"^\(%(\w+),%(\w+),4\),%(\w+)$")
 SWITCH_FIXED = re.compile(r"^-?0x[0-9a-f]+\(%rip\),\s*%(\w+)$")
 SWITCH_PICKED = re.compile(r"^(?:-?0x[0-9a-f]+)?\(%(\w+)\),\s*%(\w+)$")
 SWITCH_RIP = re.compile(r"^(-?0x[0-9a-f]+)\(%rip\),%(\w+)$")
+SWITCH_NULLS = 16			# null entries in a row that a table may have
 SWITCH_BACK = 16			# how far back a dispatch may be spread
 # What `offset_join` reads: an offset out of a table, 32 bits signed or not,
 # or 16; and a `lea` that joins it to its base with a displacement.
@@ -13986,6 +13987,28 @@ def switch_data_rows(instructions, plain):
 	return turned
 
 
+def rva_entries(data, where, origin, starts):
+	"""(targets, slots) of the table of RVAs at file offset `where`.
+
+	It runs until an entry stops naming an instruction. **RVA 0 is MSVC's
+	entry for a case that cannot happen**: a slot, with more behind it. At
+	the end one is counted at most, since a byte table that begins with
+	noughts may stand there. Where the offsets are from an instruction,
+	0 is that one. Pure. Finding 430.
+	"""
+	targets, slots, nulls = [], 0, 0
+	while where + (slots + nulls + 1) * 4 <= len(data):
+		value = struct.unpack_from("<I", data, where + (slots + nulls) * 4)[0]
+		if targets and not value and origin not in starts 				and nulls < SWITCH_NULLS:
+			nulls += 1
+			continue
+		if origin + value not in starts:
+			break
+		targets.append(origin + value)
+		slots, nulls = slots + nulls + 1, 0
+	return targets, slots + min(nulls, 1)
+
+
 def switch_orphans(instructions, blocked, spans, known):
 	"""`{jump: block}`: jumps through a register that hid their cases.
 
@@ -14132,9 +14155,12 @@ def switch_targets(instructions, binary, starts, again=None):
 		share of entries naming an instruction falls for good.
 		"""
 		where, width = at(table), struct.calcsize(layout)
+		if layout == "<I":
+			return ([], 0) if where is None else \
+				rva_entries(data, where, origin, starts)
 		named, lead, kept, k = [], 0, 0, 0
 		while where is not None and where + (k + 1) * width <= len(data) \
-				and (lead == k or k < OFFSET_SPAN and layout != "<I") \
+				and (lead == k or k < OFFSET_SPAN) \
 				and not (k and origin == table and layout == "<i"
 				         and another_at(table + 4 * k)):
 			target = origin + struct.unpack_from(
@@ -14192,7 +14218,7 @@ def switch_targets(instructions, binary, starts, again=None):
 					continue
 				else:
 					continue
-				if len(named) < 2:
+				if (lead if layout == "<I" else len(named)) < 2:
 					continue
 				seen[key] = True
 				landing[into] = row[0], True
@@ -14274,12 +14300,13 @@ def switch_targets(instructions, binary, starts, again=None):
 		# The table runs until an entry stops naming an instruction. Two
 		# entries is the floor: a one-armed switch is not one, and a lone
 		# coincidence should not become a table.
-		entries, k = [], 0
-		while where + k * 4 + 4 <= len(data):
+		entries, k = rva_entries(data, where, origin, starts) \
+			if layout == "<I" else ([], 0)
+		while layout == "<i" and where + k * 4 + 4 <= len(data):
 			value = struct.unpack_from(layout, data, where + k * 4)[0]
 			if origin + value not in starts:
 				break
-			if k and layout == "<i" and another_at(origin + k * 4):
+			if k and another_at(origin + k * 4):
 				break
 			entries.append(origin + value)
 			k += 1
@@ -14288,7 +14315,7 @@ def switch_targets(instructions, binary, starts, again=None):
 		# never ours to rewrite.
 		if entries:
 			SWITCH_DATA.append((base + offset,
-			                    base + offset + 4 * len(entries)))
+			                    base + offset + 4 * k))
 		# **Every byte of an index table names a slot of the dword table**,
 		# so it is less than that table's length, and the first byte that
 		# is not ends it. Without this the 256-byte fallback, taken where
@@ -14296,8 +14323,8 @@ def switch_targets(instructions, binary, starts, again=None):
 		# the next function's prologue and kept three of its VEX
 		# instructions as data. A bound the dispatch checks still wins
 		# where it is shorter.
-		index_table(switch_index(window), len(entries))
-		if len(entries) >= 2:
+		index_table(switch_index(window), k)
+		if entries and k >= 2:
 			found.update(entries)
 			if row[0] in SWITCH_SINCE:
 				SWITCH_JUMPS.setdefault(row[0], set()).update(entries)
@@ -19694,6 +19721,16 @@ def switch_selftest():
 				print(f"selftest: {what}: {name} gave {got}, want {want}",
 				      file=sys.stderr)
 				failures += 1
+	for words, want in (((0x10, 0x20, 0x99), ([0x10, 0x20], 2)),
+	                    ((0x10, 0, 0x20, 0, 0, 0x99), ([0x10, 0x20], 4)),
+	                    ((0, 0x10), ([], 0)), ((0x10, 0), ([0x10, 0], 2)),
+	                    ((0x10, 0, 0x99), ([0x10], 2))):
+		got = rva_entries(struct.pack(f"<{len(words)}I", *words), 0, 0,
+		                  {0x10, 0x20} if words[-1] else {0, 0x10})
+		if got != want:
+			failures += 1
+			print(f"selftest: rva_entries gave {got} of {words}, want {want}",
+			      file=sys.stderr)
 	failures += switch_island_selftest()
 	if not failures:
 		print(f"selftest: {len(SWITCH_CASES)} switch dispatches, "

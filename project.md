@@ -14190,6 +14190,16 @@ number that is easy to compute is not thereby the number the claim needs.
 **`make check` was green throughout.** Nothing in the suite exercises a borrowing run with a
 clashing passenger, which is why the fixture had to come from outside it.
 
+### Finding 430 -- a case that cannot happen
+
+MSVC writes a null in a table of RVAs for a case the source says cannot happen. The table
+ended there for the tool: what stood behind it was not kept clear, and a table of one case
+and a null was none. Starfield has 59 with one, all at the end, and one of the second kind,
+`0x143142c6d`, which had `verify` say UNREAD; no window was near its case. A null counts as an
+entry now, where 0 names no instruction: in assembly the offsets may be from the first case,
+whose own is 0, as one of Stockfish's is. Fixtures `switchhole` and `switchholenear`, by the
+two readers there are: both die with the old tool.
+
 ### Finding 429 -- a dispatch whose index was multiplied beforehand
 
 `rav1e.dll` has five of them, in dav1d's `cfl_ac`, which reads a shuffle and a jump by one index:
