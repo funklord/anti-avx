@@ -159,12 +159,13 @@ def warn_beyond_text(path):
 
 	The rewriter reads `.text` and nothing else, so what is here stays as it
 	is. No image among the games measured has any; one that did was called
-	done without a word. `.avxsse` is the rewrite's own. Finding 399.
+	done without a word. `.avxsse` is the rewrite's own. Finding 399. So is
+	`.avxidx`, whose numbers can read as VEX by chance. Finding 420.
 	"""
 	for section in pe_image.headers_of(path).sections:
 		name = section.name.decode("ascii", "replace")
 		if not section.flags & SECTION_EXECUTE or not section.rsize \
-				or name in (".text", ".avxsse"):
+				or name in (".text", ".avxsse", ".avxidx"):
 			continue
 		vex, _total = vex_count(path, name)
 		if vex:

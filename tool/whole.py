@@ -614,6 +614,8 @@ def take_signs(code, site):
 			code.op(b"\xc1", 4, RAX, 32, bytes((bits,)))
 		code.alu(0x09, RAX, RCX, 32)
 	if site.reg in SAVED:
+		# Only what is marked is put back, and this is put back changed.
+		code.touched.add(site.reg)
 		code.store(RCX, frame(GENERALS + 8 * SAVED.index(site.reg)))
 	else:
 		code.move(RCX, site.reg)
@@ -1002,6 +1004,23 @@ def copy_value(code, site):
 	half(code, B + 16, D + 16)
 
 
+def insert_element(code, site):
+	"""`vinsertps`. From a register the immediate says which element, and
+	from memory there is one."""
+	code.load(0, frame(A))
+	code.load(1, frame(B))
+	code.vector(b"\x3a\x21", 0, 1, prefix=b"\x66")
+	code.out.append(site.immediate & (
+		0x3F if isinstance(site.rm, Memory) else 0xFF))
+	code.save(0, frame(D))
+
+
+def from_general(code, site):
+	"""`vmovd` and `vmovq` into a vector register, zeroes above."""
+	half(code, None, D)
+	code.copy(frame(B), frame(D), 64 if site.vex["W"] else 32)
+
+
 def store_past_cache(code, site):
 	"""`vmovntps` and its kin, as two of the SSE ones."""
 	for at in each(site, 16):
@@ -1082,6 +1101,10 @@ def operation_of(mnemonic, encoding):
 		return shift_by_immediate
 	if mnemonic in LANE_WISE:
 		return lane_wise
+	if mnemonic == "vinsertps":
+		return insert_element
+	if mnemonic in ("vmovd", "vmovq") and opcode == 0x6E:
+		return from_general
 	return None
 
 
@@ -1264,13 +1287,22 @@ def lower_one(code, operation, vex, encoding, mnemonic, address, _flags_live,
 	elif mnemonic in TESTS:
 		reads += [(site.reg, A, wide)]
 	elif mnemonic not in UNARY and operation not in (
-			widen, take_signs, copy_value, shift_by_immediate):
+			widen, take_signs, copy_value, shift_by_immediate, from_general):
 		reads += [(site.vvvv, A, wide)]
 	if operation is multiply_add:
 		reads += [(site.reg, C, wide)]
 	if operation is blend_by_mask:
 		reads += [(site.immediate >> 4, C, wide)]
-	if not memory and not to_rm:
+	if operation is from_general and not memory:
+		held = site.rm
+		if held in SAVED:
+			code.touched.add(held)		# So that it is saved.
+			if held not in kept:
+				code.move(frame(GENERALS + 8 * SAVED.index(held)), RAX)
+				kept.discard(RAX)
+				held = RAX
+		code.store(held, frame(B))
+	elif not memory and not to_rm:
 		reads += [(site.rm, B, 1 if mnemonic in READS
 		           or (mnemonic in SHIFTS and operation is lane_wise)
 		           or operation is widen
@@ -1398,6 +1430,10 @@ def memory_size(site, operation, wide):
 			or mnemonic == "vcvtss2sd" else 8
 	if operation is widen:
 		return WIDENING[mnemonic] * wide
+	if operation is insert_element:
+		return 4
+	if operation is from_general:
+		return 8 if site.vex["W"] else 4
 	if mnemonic in SHIFTS:
 		return 16
 	return READS.get(mnemonic, (8 if mnemonic == "vcvtph2ps" else 16) * wide)

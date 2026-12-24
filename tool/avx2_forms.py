@@ -290,8 +290,22 @@ def forms():
 			for scale in (1, 4):
 				yield f"{name} {value}3,64(%rax,{index}4,{scale}),{value}0", BITS
 			yield f"{name} {value}0,64(%rax,{index}4,8),{value}2", BITS
+	for text in ("$0xDC,%xmm1,%xmm2,%xmm0", "$0x80,%xmm3,%xmm2,%xmm3",
+	             "$0x62,(%rax),%xmm1,%xmm0", "$0xC0,(%rax),%xmm0,%xmm0"):
+		yield f"vinsertps {text}", BITS
+	for source, name in (("%ecx", "vmovd"), ("%edx", "vmovd"),
+	                     ("(%rax)", "vmovd"), ("%rcx", "vmovq"),
+	                     ("%rax", "vmovq"), ("%r11", "vmovq")):
+		# The address in %rax differs from one program to the next.
+		first = "movl $77,%eax; movl $78,%r11d; " if source in (
+			"%rax", "%r11") else ""
+		for number in (0, 3):
+			yield f"{first}{name} {source},%xmm{number}", BITS
 	for name in ("vmovmskps", "vmovmskpd", "vpmovmskb"):
 		yield f"{name} %ymm1,%ecx", BITS
+		# And what `whole` has no use for itself, which it did not restore.
+		for number in ("%eax", "%edx", "%r8d", "%r9d", "%r10d", "%r11d"):
+			yield f"{name} %ymm1,{number}; movl {number},%ecx", BITS
 	for name in ("vextractf128", "vextracti128"):
 		for half in (0, 1):
 			for target in ("%xmm0", "%xmm1", "(%rax)"):

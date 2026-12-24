@@ -1091,7 +1091,7 @@ PE_NAMES   = aliasing memory branch ymm zerofill unrolled crossblock riprel \
              twostore loopcopy lowwrite zerorun loophead zerochain \
              swallowjmp condbefore rspcopy longpair splat constant constloop \
              mxcsr splatrun splatop extract shadowspill regionlive \
-             tlsspill spanblock regioncarry swallowcall condswallow dataisland repairdrop conservative switchtable switchfar switchlost unalignedfixed memsrc varshift lanealias tramp trampnop tramptail clearpath clearjump clearcall clearheld ymmreturn ymmpointer switchzero loopcall framedown ripload switchfixed cleartwin leafswitch storeform setss tailswitch sqrtloop guardcarry exitfirst unitpassstack cmpimm hammock unaligned ripstore reaim fwdhammock fwdspill shadowlea fwdalt rider stackride stackrsp permilmem stackflags stackpass chainstore leafsync closejcc cmpgt rvatable gaprun stubreaim hammockspill fwdborrow swallowicall ehstate spillcall leafcpuid unalignedfma128 unalignedfma213 negated
+             tlsspill spanblock regioncarry swallowcall condswallow dataisland repairdrop conservative switchtable switchfar switchlost unalignedfixed memsrc varshift lanealias tramp trampnop tramptail clearpath clearjump clearcall clearheld ymmreturn ymmpointer switchzero loopcall framedown ripload switchfixed cleartwin leafswitch storeform setss tailswitch gatherzero testzero roomgiven jumpbefore switchpicked tableend clearpair sqrtloop guardcarry exitfirst unitpassstack cmpimm hammock unaligned ripstore reaim fwdhammock fwdspill shadowlea fwdalt rider stackride stackrsp permilmem stackflags stackpass chainstore leafsync closejcc cmpgt rvatable gaprun stubreaim hammockspill fwdborrow swallowicall ehstate spillcall leafcpuid unalignedfma128 unalignedfma213 negated
 PE_SOURCES = $(PE_NAMES:%=$(BUILD_DIR)/pe-%.exe)
 PE_LISTINGS= $(PE_NAMES:%=$(BUILD_DIR)/pe-%.asm)
 PE_FIXED   = $(PE_NAMES:%=$(BUILD_DIR)/sse-%.exe)
@@ -1951,7 +1951,9 @@ check-integers: $(BUILD_DIR)/integers-sse.exe $(BUILD_DIR)/integers-lzcnt.exe \
 # under wine against the same compiler's Linux build under qemu. The seeds
 # are fixed, so a failure is one to look at rather than one to run again;
 # `make check-random RANDOM_SEEDS="1200 1400"` asks others. Finding 419.
-RANDOM_SEEDS = 0 60
+# Those from 10000 on have a wider vocabulary. Finding 420.
+RANDOM_SEEDS = 0 40
+WIDER_SEEDS = 10000 10080
 
 check-random: anti-avx
 	@command -v wine >/dev/null 2>&1 || \
@@ -1959,8 +1961,10 @@ check-random: anti-avx
 	@mkdir -p $(PE_PREFIX)
 	$(WINE_CANARY)
 	@trap '$(WINE_STOP)' EXIT; \
-	$(WINE_ENV) python3 tool/random_programs.py $(RANDOM_SEEDS) \
-		$(BUILD_DIR)/random
+	for seeds in "$(RANDOM_SEEDS)" "$(WIDER_SEEDS)"; do \
+		$(WINE_ENV) python3 tool/random_programs.py $$seeds \
+			$(BUILD_DIR)/random || exit 1; \
+	done
 
 # **A DLL with no C runtime, whose rewrite stands a per-thread block up**,
 # built twice: with no TLS directory, so the rewrite adds one, and with an

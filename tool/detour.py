@@ -6081,6 +6081,16 @@ def whole_takes(instructions, position, blocked):
 		and not PARTLY_ZEROED.get(address)
 
 
+def falls_into(mnemonic, operands, start, window):
+	"""Whether a jump can stand first in a window: one that is not always
+	taken, and goes to no place inside. A `vcvtpd2ps` of four bytes between
+	a `jne` and a jump's target has nothing else to take along. Finding
+	420."""
+	target = scratch_finder.branch_target(operands or "")
+	return conditional_branch(mnemonic) and target is not None \
+		and not start < target < start + window
+
+
 def whole_candidate(instructions, plain, index, ranges, tls, blocked, scope,
                     more=0):
 	"""A site for `whole.lower`, or None.
@@ -6141,10 +6151,18 @@ def whole_candidate(instructions, plain, index, ranges, tls, blocked, scope,
 		if window < 5 or max(at, address) != start + len(
 				instructions[min(other, index)][1]) \
 				or (name.startswith(CONTROL_PREFIXES)
-				    and not (other > index and swallowable_transfer(
-					    bytes_, name, texts, comment, at))) \
-				or at in CLEARING_WRITERS \
+				    and not (swallowable_transfer(
+					    bytes_, name, texts, comment, at)
+				             and (other > index or falls_into(
+					             name, texts, start, window)))) \
 				or not inplace.covered_by(ranges, start, window):
+			continue
+		# One that must clear a slot does so here too, and cannot be moved.
+		if at in CLEARING_WRITERS:
+			if fallback is None and whole_takes(instructions, other,
+			                                    blocked):
+				fallback = made(start, window, [], [],
+				                sorted((index, other)))
 			continue
 		neighbour = beside((
 			at, bytes_, comment, texts, name,
@@ -9855,7 +9873,11 @@ class UpperFlow:
 		digits = register[len("%ymm"):]
 		if "mm" + digits not in (operands or ""):
 			return None
-		last = inplace.split_operands(operands)[-1]
+		fields = inplace.split_operands(operands)
+		last = fields[-1]
+		if mnemonic.startswith(GATHERS) \
+				and fields[0] in ("%xmm" + digits, register):
+			return fields[0] != register	# It zeroes its mask.
 		if last not in ("%xmm" + digits, register) \
 				or mnemonic in NOT_A_WRITE:
 			return None
@@ -11830,10 +11852,11 @@ def reaching_definitions(instructions, index, register, blocked, limit=640,
 		if narrow in operands or register in operands:
 			# In AT&T the destination is the last operand, and the one family
 			# that writes a non-last one is `vgather*`, which zeroes its mask.
-			# There are none in `.text`, checked rather than assumed, so a
-			# register named anywhere but last is read-only.
+			# A register named anywhere else but last is read-only.
 			fields = inplace.split_operands(operands)
-			if fields and fields[-1] in (narrow, register):
+			if fields and (fields[-1] in (narrow, register)
+			               or mnemonic.startswith(GATHERS)
+			               and fields[0] in (narrow, register)):
 				# **This instruction decides the value, however control
 				# arrived**, so whether it is a branch target does not matter
 				# and must not be asked -- the first version of this
@@ -13380,6 +13403,7 @@ SWITCH_ADD = re.compile(r"^%(\w+),%(\w+)$")
 SWITCH_RELATIVE = re.compile(r"^\(%(\w+),%(\w+),4\),%(\w+)$")
 # One entry of it read by its own address, the index being known.
 SWITCH_FIXED = re.compile(r"^-?0x[0-9a-f]+\(%rip\),\s*%(\w+)$")
+SWITCH_PICKED = re.compile(r"^(?:-?0x[0-9a-f]+)?\(%(\w+)\),\s*%(\w+)$")
 SWITCH_RIP = re.compile(r"^(-?0x[0-9a-f]+)\(%rip\),%(\w+)$")
 SWITCH_BACK = 16			# how far back a dispatch may be spread
 # What `offset_join` reads: an offset out of a table, 32 bits signed or not,
@@ -13412,6 +13436,8 @@ SWITCH_GUARD = True
 # The jumps `switch_targets` saw take a table's offset and found no table
 # for: each may land anywhere, and nothing keeps a window off it there.
 SWITCH_UNREAD = []
+# {a jump nothing was read for: a block of its function nothing reaches}
+SWITCH_ORPHANS = {}
 # Whether a stale upper half read by a surviving VEX instruction is
 # repaired. Off by default since 2026-10-13, on the holder's decision: the
 # image is for machines without AVX, where such a reader faults before it
@@ -13795,6 +13821,16 @@ def offset_join(window):
 	else:
 		return None
 	for row in rows[-2::-1]:
+		# **Or the entry a constant picks**, read through the table's own
+		# register with nothing to scale, or by its own address: gcc kept
+		# the jump and knew the index. The table is where that register
+		# points, whichever entry this is. Finding 420.
+		fixed = SWITCH_PICKED.match(row[3] or "") \
+			if row[2] == "movslq" and mnemonic == "add" else None
+		if fixed and fixed.group(2) in pair and pair[0] != pair[1]:
+			base = pair[pair[0] == fixed.group(2)]
+			if fixed.group(1) in (base, "rip"):
+				return base, base, 0, "<i", 0
 		match = OFFSET_LOAD.match(row[3] or "")
 		if not match:
 			continue
@@ -13859,7 +13895,40 @@ def switch_data_rows(instructions, plain):
 	return turned
 
 
-def switch_targets(instructions, binary, starts):
+def switch_orphans(instructions, blocked, spans, known):
+	"""`{jump: block}`: jumps through a register that hid their cases.
+
+	**A `switch` in a form nobody knows leaves a trace**: its function jumps
+	through a register, not among the `known`, and also holds a block after
+	a `jmp` or a `ret` that nothing seen reaches. A tail call through a
+	pointer has the first without the second, dead code the second without
+	the first. Three forms were found by the wrong value they led to;
+	this says so before that. A function of `spans` has one entry at most. Pure.
+	Finding 420.
+	"""
+	starts = [low for low, _high in spans]
+	jumps, lone, ended = {}, {}, None
+	for row in instructions:
+		address, mnemonic, operands = row[0], row[2], row[3] or ""
+		k = bisect.bisect_right(starts, address) - 1
+		if k < 0 or address >= spans[k][1]:
+			ended = None
+			continue
+		padding = mnemonic.startswith(("nop", "int3", "data16", "cs", "xchg",
+		                               "(bad)"))
+		if ended == k and not padding:
+			if address not in blocked and address != starts[k]:
+				lone.setdefault(k, address)
+			ended = None
+		if mnemonic == "jmp" and operands.startswith("*%") \
+				and address not in known:
+			jumps.setdefault(k, address)
+		if mnemonic in ("jmp", "ret"):
+			ended = k
+	return {jumps[k]: lone[k] for k in sorted(jumps) if k in lone}
+
+
+def switch_targets(instructions, binary, starts, again=None):
 	"""Where an indirect `jmp` through a switch table can land.
 
 	**`targets.from_switch_tables` has the wrong base.** Its docstring says
@@ -13930,6 +13999,8 @@ def switch_targets(instructions, binary, starts):
 	# Rows are indexed rather than unpacked so four-field `parse_listing`
 	# output works as well as five-field `parse_with_comments`.
 	window = deque(maxlen=SWITCH_BACK)
+	# The sum may stand further off, with the block's work behind it.
+	longer = deque(maxlen=OFFSET_NEAR)
 	# {register: [(address, where)]}: what the latest `lea`s put in each.
 	bases, seen = {}, {}
 	# {register: whether a table was found} for the latest offset joined to
@@ -13940,6 +14011,25 @@ def switch_targets(instructions, binary, starts):
 
 	def near(joins, address):
 		return [one for one in joins if address - one[0] <= OFFSET_NEAR]
+
+	named_places = set()
+
+	def another_at(address):
+		"""Whether the next table begins here: a `lea` names the place.
+
+		**They lie end to end**, and an offset from the next, added to this
+		one, can name an instruction as well: a leaf was cut in two there,
+		and its first half left alone as code nothing enters. Finding 420.
+
+		`instructions` can be read once only, where `again` gives another.
+		"""
+		if not named_places:
+			named_places.update(
+				one[0] + len(one[1]) + int(match.group(1), 16)
+				for one in (instructions if again is None else again())
+				if one[2] == "lea"
+				for match in [SWITCH_RIP.match(one[3] or "")] if match)
+		return address in named_places
 
 	def entries_of(table, origin, layout):
 		"""(targets, how many lead it without a hole) of an offset table.
@@ -13953,7 +14043,9 @@ def switch_targets(instructions, binary, starts):
 		where, width = at(table), struct.calcsize(layout)
 		named, lead, kept, k = [], 0, 0, 0
 		while where is not None and where + (k + 1) * width <= len(data) \
-				and (lead == k or k < OFFSET_SPAN and layout != "<I"):
+				and (lead == k or k < OFFSET_SPAN and layout != "<I") \
+				and not (k and origin == table and layout == "<i"
+				         and another_at(table + 4 * k)):
 			target = origin + struct.unpack_from(
 				layout, data, where + k * width)[0]
 			k += 1
@@ -14037,6 +14129,7 @@ def switch_targets(instructions, binary, starts):
 	SWITCH_MERGED = ([], [], 0)
 	for row in instructions:
 		window.append(row)
+		longer.append(row)
 		mnemonic, operands = row[2], row[3] or ""
 		if OFFSET_TABLES and mnemonic in ("lea", "add"):
 			match = SWITCH_RIP.match(operands) if mnemonic == "lea" else None
@@ -14061,11 +14154,13 @@ def switch_targets(instructions, binary, starts):
 		# for a function's only by its other exits. Finding 419.
 		joins = near(aims.get(operands[2:], ()), row[0])
 		aimed = bool(joins)
-		summed = summed_jump(window)
+		summed = summed_jump(longer)
 		if summed is not None and summed[1] is not None:
 			SWITCH_SINCE[row[0]] = summed[1]
-			for where, named in joins:
+			# However far off that sum stands.
+			for where, named in aims.get(operands[2:], ()):
 				if where == summed[0]:
+					aimed = True
 					SWITCH_JUMPS.setdefault(row[0], set()).update(named)
 		offset = switch_dispatch(window)
 		# gcc's tables hold offsets from the table itself, signed; MSVC's
@@ -14092,6 +14187,8 @@ def switch_targets(instructions, binary, starts):
 		while where + k * 4 + 4 <= len(data):
 			value = struct.unpack_from(layout, data, where + k * 4)[0]
 			if origin + value not in starts:
+				break
+			if k and layout == "<i" and another_at(origin + k * 4):
 				break
 			entries.append(origin + value)
 			k += 1
@@ -14265,6 +14362,9 @@ def stale_upper_reads(instructions, blocked, sources, placed, patched,
 	return found, unknown, unsure
 
 
+GATHERS = ("vgather", "vpgather")
+
+
 def upper_half_sources(mnemonic, operands):
 	"""The `%ymm` operands whose UPPER half this instruction reads.
 
@@ -14294,6 +14394,16 @@ def upper_half_sources(mnemonic, operands):
 			mnemonic.startswith(("vfmadd", "vfmsub", "vfnmadd", "vfnmsub",
 			                     "vfmaddsub", "vfmsubadd", "vpdp"))):
 		sources.append(fields[-1])
+	# **And a test writes none of them**, so its last is read as well.
+	if mnemonic in NOT_A_WRITE and fields[-1].startswith("%ymm"):
+		sources.append(fields[-1])
+	# **A gather reads two more**: the index, which is named inside the
+	# address, and the destination, which keeps what its mask leaves out.
+	# An index zeroed by a 128-bit `vpxor` was read from a slot nothing had
+	# cleared, and the load went astray. Finding 420.
+	if mnemonic.startswith(GATHERS):
+		sources += [one for one in re.findall(r"%ymm\d+", fields[1])
+		            + [fields[-1]] if one.startswith("%ymm")]
 	if mnemonic.startswith(("vinsertf128", "vinserti128")) \
 			and immediate in ("$0x1", "$1"):
 		return []
@@ -14483,6 +14593,13 @@ def analysis_context(binary, listing):
 		print(f"collect: {len(SWITCH_UNREAD):,} jump(s) take an offset from "
 		      f"a table nobody found, so where they land is NOT kept "
 		      f"clear, first 0x{SWITCH_UNREAD[0]:x}", file=sys.stderr)
+	SWITCH_ORPHANS.clear()
+	SWITCH_ORPHANS.update(switch_orphans(
+		instructions, blocked, inplace.function_ranges(binary),
+		SWITCH_JUMPS.keys() | set(SWITCH_UNREAD)))
+	for jump, block in list(SWITCH_ORPHANS.items())[:8]:
+		print(f"collect: the jump at 0x{jump:x} may be a switch nobody read: "
+		      f"nothing is seen to reach 0x{block:x}", file=sys.stderr)
 
 	return instructions, plain, blocked, sources, switch_tables, len(switched)
 
@@ -18955,6 +19072,19 @@ def switch_selftest():
 	it -- a defect only a forty-minute build could have found. Finding 177.
 	"""
 	failures = 0
+	# Two functions that jump through a register, one with a block nothing
+	# reaches behind it, past the padding; and one with only the block.
+	rows = [(0x10, b"", "jmp", "*%rdx"), (0x12, b"", "nopl", "0x0(%rax)"),
+	        (0x18, b"", "ud2", ""), (0x20, b"", "jmp", "*%rax"),
+	        (0x30, b"", "ret", ""), (0x31, b"", "ud2", "")]
+	spans = [(0x10, 0x20), (0x20, 0x30), (0x30, 0x40)]
+	for blocked, known, want in ((set(), set(), {0x10: 0x18}),
+	                             ({0x18}, set(), {}), (set(), {0x10}, {})):
+		got = switch_orphans(rows, blocked, spans, known)
+		if got != want:
+			failures += 1
+			print(f"selftest: switch_orphans gave {got}, want {want}",
+			      file=sys.stderr)
 	for what, rows, expected in SWITCH_CASES:
 		window = [(0, b"", mnemonic, operands) for mnemonic, operands in rows]
 		got = switch_dispatch(window)
@@ -21655,6 +21785,10 @@ def rescue_seat(entries, i, start, reach, taken):
 	register its own candidate was given, from `borrow_that_lowers` at this
 	same address, so it is as valid here as there.
 	"""
+	# Nor what another window was given its place for. Finding 420.
+	if any(low <= start + reach < high and start < low
+	       for low, high in ROOM_GIVEN):
+		return None
 	seated = {index for index, _entry, _grew in taken}
 	for j in range(i + 1, len(entries)):
 		if j in seated:
@@ -21846,11 +21980,91 @@ def reaim_in_stubs(start, stub_address, outer, instub, spans, built, blob,
 
 def place_stubs(candidates, stub_base, spill_base=0, reasons=None,
                 detail=None, home=None, tls=None):
+	"""`settle`, and again with room made for the sites it lost.
+
+	**The first window to want an instruction gets it**, also where it had
+	another choice and the site it shuts out had none: a `vzeroupper` with
+	a call behind it needs the move before it, which the store before that
+	had taken along without having to. So each lost site is given one of
+	its windows and what overlaps that is withdrawn, and the outcome is
+	kept where fewer sites are lost. Finding 420.
+	"""
+	def tried(given):
+		spans = [(found[0], found[0] + found[4]) for found in given.values()]
+		left = [one for one in candidates
+		        if not any(one[0] < high and low < one[0] + one[4]
+		                   for low, high in spans)]
+		ROOM_GIVEN[:] = spans
+		found = settle(left + list(given.values()), stub_base, spill_base,
+		               home, tls)
+		return found, lost_sites(found[0][0])
+
+	best, lost = tried({})
+	given, stale = {}, False
+	for turn in range(ROOM_TURNS if WHOLE_OFFER is not None else 0):
+		more = dict(given)
+		for address in sorted(lost):
+			choices = room_choices(candidates, address)
+			if turn < len(choices) and not any(
+					choices[turn][0] < one[0] + one[4]
+					and one[0] < choices[turn][0] + choices[turn][4]
+					for one in more.values()):
+				more[address] = choices[turn]
+		if len(more) == len(given):
+			break
+		found, now = tried(more)
+		if now - lost:
+			# What costs another site its place is not given it.
+			more = {address: one for address, one in more.items()
+			        if address in given or not any(
+				        abs(other - address) < ROOM_REACH
+				        for other in now - lost)}
+			found, now = tried(more)
+		stale = len(now) >= len(lost)
+		if not stale:
+			best, lost, given = found, now, more
+	if stale:
+		# The tables beside the candidates are those of the last attempt.
+		best, lost = tried(given)
+	out, first = best
+	if reasons is not None:
+		reasons.update(first[0])
+	if detail is not None:
+		detail.update(first[1])
+	return out
+
+
+# How many windows of a lost site are tried, and how far from it one may
+# have cost another site its own.
+ROOM_TURNS = 4
+# Where they stand while they are tried: (start, end).
+ROOM_GIVEN = []
+ROOM_REACH = 64
+
+
+def lost_sites(placed):
+	"""The sites no placed window covers."""
+	spans = sorted((site, site + window)
+	               for site, window, _at, _size, _prologue in placed)
+	return {address for address in COLLECT_SEEN
+	        if not inside_spans(spans, address)}
+
+
+def room_choices(candidates, address):
+	"""The windows that could hold the site at `address`, shortest first."""
+	choices = sorted((one for one in candidates
+	                  if one[0] <= address < one[0] + one[4]),
+	                 key=lambda one: one[4])
+	last_resort = WHOLE_OFFER(address)
+	return choices + ([last_resort] if last_resort is not None else [])
+
+
+def settle(candidates, stub_base, spill_base, home, tls):
 	"""`place_once`, and again with what it lost offered to `whole`.
 
 	A window can be refused when its stub is built, or lost to one placed
 	before it, and take sites with it that no other window holds. Those are
-	known only now. Finding 393.
+	known only now. Finding 393. (what `place_once` gave, (reasons, detail)).
 	"""
 	first = Counter(), {}
 	out = place_once(candidates, stub_base, spill_base, first[0], first[1],
@@ -21891,11 +22105,7 @@ def place_stubs(candidates, stub_base, spill_base=0, reasons=None,
 			break
 		barred |= astray
 		TAIL_SLOTS.clear()
-	if reasons is not None:
-		reasons.update(first[0])
-	if detail is not None:
-		detail.update(first[1])
-	return out
+	return out, first
 
 
 def tail_holds(stand, slot):
@@ -23563,6 +23773,11 @@ def verify(original, patched, listing=None):
 		print(f"verify: UNREAD -- {len(SWITCH_UNREAD):,} jump(s) take an "
 		      f"offset from a table nobody found, so nothing kept the "
 		      f"rewrite off where they land, first 0x{SWITCH_UNREAD[0]:x}")
+	if SWITCH_ORPHANS:
+		jump, block = next(iter(SWITCH_ORPHANS.items()))
+		print(f"verify: UNREAD -- {len(SWITCH_ORPHANS):,} jump(s) may be a "
+		      f"switch of a form not known, first 0x{jump:x}, as nothing is "
+		      f"seen to reach 0x{block:x}")
 	if signs_in_image != SIGN_POOL:
 		print(f"verify: FAILED -- the stub section "
 		      f"{'holds' if signs_in_image else 'lacks'} the sign constants "
@@ -24030,7 +24245,8 @@ def verify(original, patched, listing=None):
 	# switch table names in the ORIGINAL must still begin an instruction in
 	# the rewritten binary. Finding 177.
 	resolved, resolved_tables, dispatches = switch_targets(
-		inplace.parse_listing(listing), original, before_bounds)
+		inplace.parse_listing(listing), original, before_bounds,
+		lambda: inplace.parse_listing(listing))
 	inside_switch = {a for a in resolved
 	                 if vaddr <= a < vaddr + size and a in before_bounds}
 	broken_switch = inside_switch - after_bounds

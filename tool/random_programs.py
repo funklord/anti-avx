@@ -74,6 +74,74 @@ MADE = {
 	"i": ("_mm256_movemask_ps([F])", "_mm_cvtsi128_si32([Y])",
 	      "([i]+[9])", "([i]^[i])"),
 }
+# **What seeds from `WIDER` on have besides**: more kinds of operation, and a
+# last expression that names every value, so that all are live to the end
+# and the compiler reaches for xmm8 and above, and for the stack. The
+# earlier seeds are the programs they were.
+WIDER = 10000
+MORE = {
+	"F": ("_mm256_sub_ps([F],[F])", "_mm256_min_ps([F],[F])",
+	      "_mm256_unpackhi_ps([F],[F])", "_mm256_blend_ps([F],[F],[256])",
+	      "_mm256_permute_ps([F],[256])", "_mm256_hadd_ps([F],[F])",
+	      "_mm256_addsub_ps([F],[F])", "_mm256_moveldup_ps([F])",
+	      "_mm256_permutevar8x32_ps([F],[I])", "_mm256_round_ps([F],[4])",
+	      "_mm256_permutevar_ps([F],[I])", "_mm256_xor_ps(fix([F]),fix([F]))",
+	      "fix(_mm256_fmadd_ps([F],[F],[F]))",
+	      "fix(_mm256_fnmsub_ps([F],[F],[F]))",
+	      "_mm256_andnot_ps(fix([F]),fix([F]))",
+	      "_mm256_dp_ps(fix([F]),fix([F]),[256])",
+	      "_mm256_maskload_ps(mem+([i]&127),[I])",
+	      "_mm256_i32gather_ps(mem,_mm256_and_si256([I],"
+	      "_mm256_set1_epi32(127)),4)",
+	      "_mm256_castpd_ps(_mm256_unpacklo_pd(_mm256_castps_pd([F]),"
+	      "_mm256_castps_pd([F])))",
+	      "_mm256_castpd_ps(_mm256_cvtepi32_pd([Y]))",
+	      "_mm256_castpd_ps(_mm256_permute4x64_pd(_mm256_castps_pd([F]),"
+	      "[256]))",
+	      "_mm256_castpd_ps(_mm256_shuffle_pd(_mm256_castps_pd([F]),"
+	      "_mm256_castps_pd([F]),[16]))"),
+	"I": ("_mm256_sub_epi16([I],[I])", "_mm256_mullo_epi32([I],[I])",
+	      "_mm256_mulhi_epi16([I],[I])", "_mm256_madd_epi16([I],[I])",
+	      "_mm256_sad_epu8([I],[I])", "_mm256_packs_epi32([I],[I])",
+	      "_mm256_packus_epi16([I],[I])", "_mm256_slli_epi16([I],[16])",
+	      "_mm256_srl_epi32([I],[Y])", "_mm256_sllv_epi32([I],[I])",
+	      "_mm256_srav_epi32([I],[I])", "_mm256_srlv_epi64([I],[I])",
+	      "_mm256_alignr_epi8([I],[I],[32])", "_mm256_abs_epi8([I])",
+	      "_mm256_bsrli_epi128([I],[16])", "_mm256_mul_epu32([I],[I])",
+	      "_mm256_cmpgt_epi32([I],[I])", "_mm256_cmpeq_epi8([I],[I])",
+	      "_mm256_blendv_epi8([I],[I],[I])", "_mm256_min_epu8([I],[I])",
+	      "_mm256_permute4x64_epi64([I],[256])",
+	      "_mm256_permute2x128_si256([I],[I],[1|8|32|33|49|128])",
+	      "_mm256_inserti128_si256([I],[Y],[2])",
+	      "_mm256_cvtepu8_epi32([Y])", "_mm256_broadcastb_epi8([Y])",
+	      "_mm256_shufflehi_epi16([I],[256])", "_mm256_sign_epi16([I],[I])",
+	      "_mm256_blend_epi16([I],[I],[256])",
+	      "_mm256_insert_epi32([I],[i],[8])"),
+	"X": ("_mm_max_ps([X],[X])", "_mm_movehl_ps([X],[X])",
+	      "_mm_move_ss([X],[X])", "_mm_insert_ps([X],[X],[256])",
+	      "_mm_permutevar_ps([X],[Y])", "_mm_broadcastss_ps([X])",
+	      "_mm_cvtepi32_ps(_mm_srai_epi32([Y],20))",
+	      "_mm256_cvtpd_ps(_mm256_cvtps_pd([X]))",
+	      "_mm_blendv_ps([X],[X],[X])"),
+	"Y": ("_mm_sub_epi16([Y],[Y])", "_mm_shuffle_epi8([Y],[Y])",
+	      "_mm_insert_epi16([Y],[i],[8])", "_mm_sllv_epi32([Y],[Y])",
+	      "_mm_cvttps_epi32([X])", "_mm_unpacklo_epi8([Y],[Y])",
+	      "_mm_alignr_epi8([Y],[Y],[16])", "_mm_broadcastw_epi16([Y])"),
+	"f": ("([f]-[f])", "([i]&[1|2|4]?[f]:[f])",
+	      "_mm_cvtss_f32(_mm_min_ss([X],[X]))"),
+	"i": ("_mm256_movemask_epi8([I])", "_mm_extract_epi16([Y],[8])",
+	      "_mm256_testz_si256([I],[I])", "_mm256_extract_epi32([I],[8])",
+	      "_mm_popcnt_u32([i])", "(_mm_comilt_ss([X],[X])?[i]:[i])",
+	      "_mm_movemask_ps([X])", "(int)((unsigned)[i]*[i])"),
+}
+# What takes a value of each type into a `__m256i` that holds them all. A
+# conversion for the floats: which NaN an addition gives is the operands'
+# order, which is the compiler's, and converted they are all one number.
+TAKEN = {"F": "_mm256_cvttps_epi32({})", "I": "{}",
+         "X": "_mm256_cvttps_epi32(_mm256_zextps128_ps256({}))",
+         "Y": "_mm256_zextsi128_si256({})",
+         "f": "_mm256_cvttps_epi32(_mm256_set1_ps({}))",
+         "i": "_mm256_set1_epi32({})"}
 HEAD = """#include <immintrin.h>
 #include <stdio.h>
 #ifdef _WIN32
@@ -109,6 +177,9 @@ class Program:
 
 	def __init__(self, seed):
 		self.random = random.Random(seed)
+		self.wider = seed >= WIDER
+		self.made = {kind: MADE[kind] + (MORE[kind] if self.wider else ())
+		             for kind in MADE}
 		self.signatures = []
 		parts = [HEAD]
 		for _ in range(self.random.randrange(5, 11)):
@@ -131,7 +202,7 @@ class Program:
 			                 for one in self.signatures[k][1])
 			return f"{how}{k}({given})"
 		out = []
-		for piece in pick.choice(MADE[kind]).replace("]", "[").split("["):
+		for piece in pick.choice(self.made[kind]).replace("]", "[").split("["):
 			if len(out) % 2 == 0:
 				out.append(piece)
 			elif piece in TYPES:
@@ -148,12 +219,14 @@ class Program:
 		given = [pick.choice("FFFIIXYfi") for _ in range(pick.randrange(1, 5))]
 		known = [(f"a{i}", one) for i, one in enumerate(given)]
 		lines = []
-		for i in range(pick.randrange(2, 6)):
+		for i in range(pick.randrange(2, 12 if self.wider else 6)):
 			kind = pick.choice("FFFIIXYfi")
 			lines.append(f"{TYPES[kind]} v{i} = "
 			             f"{self.value(kind, known, 2)};")
 			known.append((f"v{i}", kind))
 			lines += self.statement(result, known)
+		if self.wider:
+			lines += self.keep(known)
 		lines.append(f"return {self.value(result, known, 2)};")
 		self.signatures.append((result, given))
 		types = [TYPES[one] for one in given]
@@ -162,6 +235,15 @@ class Program:
 		        + "\n\t".join(lines) + "\n}\n"
 		        f"typedef {TYPES[result]} (V *t{k})({', '.join(types)});\n"
 		        f"static t{k} volatile p{k} = f{k};\n")
+
+	@staticmethod
+	def keep(known):
+		"""Every value of the function, stored where `main` prints it."""
+		held = "_mm256_setzero_si256()"
+		for name, kind in known:
+			held = f"_mm256_xor_si256({held},{TAKEN[kind].format(name)})"
+		return [f"_mm256_storeu_ps(mem + 96, _mm256_cvtepi32_ps("
+		        f"_mm256_srai_epi32({held}, 20)));"]
 
 	def statement(self, result, known):
 		pick = self.random
@@ -201,6 +283,8 @@ class Program:
 				call = ",".join(ARGUMENT[one].format(self.random.randrange(100))
 				                for one in given)
 				lines.append(f"show({SHOWN[result].format(f'f{k}({call})')});")
+				if self.wider:
+					lines.append("show(_mm256_loadu_ps(mem + 96));")
 		return "int main(void)\n{\n\t" + "\n\t".join(lines) + "\n}\n"
 
 
@@ -220,6 +304,10 @@ def judge(seed, where):
 		where / f"{seed}{end}" for end in (".c", ".exe", "-sse.exe", ".elf"))
 	source.write_text(Program(seed).text)
 	flags = [LEVELS[seed % 5], "-mavx2", "-ffp-contract=off", "-w", "-static"]
+	exact = []
+	if seed >= WIDER:
+		flags += ["-mfma", "-mpopcnt", "-fwrapv"]
+		exact = ["--fma=exact"]
 	linux = "clang" if seed % 4 else "gcc"
 	if seed % 4:
 		windows = ["clang", "--target=x86_64-w64-mingw32",
@@ -236,7 +324,7 @@ def judge(seed, where):
 	want = run(["qemu-x86_64", "-cpu", "max", native])
 	if want.returncode or not want.stdout:
 		return f"qemu exited {want.returncode}"
-	made = run([ROOT / "anti-avx", original, rewritten])
+	made = run([ROOT / "anti-avx", *exact, original, rewritten])
 	if made.returncode:
 		return "refused: " + (made.stdout + made.stderr)[-300:]
 	got = run(["wine", rewritten])

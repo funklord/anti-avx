@@ -14190,6 +14190,47 @@ number that is easy to compute is not thereby the number the claim needs.
 **`make check` was green throughout.** Nothing in the suite exercises a borrowing run with a
 clashing passenger, which is why the fixture had to come from outside it.
 
+### Finding 420 -- operands nobody had counted as read
+
+**The random programs got a wider vocabulary**, 117 operations for 38, FMA and
+gathers among them, and a last expression that names every value of a function, so that all are
+live at once and the compiler runs out of registers. Six of the first sixty failed, where the
+last 258 of the narrow ones had found nothing; four of the 290 after the first five repairs.
+
+| what was wrong | what it did |
+|---|---|
+| a gather's index, named inside its address, and its destination, not counted as read | the upper half's four loads went astray: a crash |
+| the last operand of `vptest` and `vtestps`, not counted as read | a test of what the slot last held |
+| a sign mask `whole` takes, into %rax, %rcx, %rdx, %r8 or %r9 | the answer lost, unless the stub had used that register itself |
+| a window that took a neighbour along which another site could not do without | that site left |
+| four bytes between a conditional jump and a jump's target | the site left |
+| a `switch` whose entry a constant picks, `movslq (%rcx),%rdx`, or summed far above its jump | wrong values, and no word of it |
+| a table read on into the next one, whose entries then named the middle of a leaf | the leaf cut in two, its first half left |
+| two neighbours that must each clear a slot; `vinsertps` and `vmovd` not known to `whole` | sites left |
+
+**The first two are one fault.** `upper_half_sources` says whose upper half an instruction reads,
+and took the last operand for the destination, as AT&T writes it, with the FMAs as the one
+exception. Whatever it leaves out is read from a slot nothing cleared when a 128-bit instruction
+zeroed the register. Starfield has one `vptest` of a ymm and no gather, so **an image built by the
+tool before this may take one branch wrongly there**.
+
+**`avx2_forms` holds every operation of `whole` to qemu and had the third in front of it**, with
+%ecx for the destination: the one register `whole` always uses, and so always puts back. The
+form is tried with each of the others now.
+
+**Room is made for a lost site** (`place_stubs`, over `settle`). Windows are placed in the order
+of their addresses and the first to want an instruction got it. Where sites are lost, each is
+given one of its own windows, what overlaps that is withdrawn, and everything is settled again;
+the outcome is kept where fewer are lost. It costs nothing where none is.
+
+**A `switch` nobody can read shows itself another way** (`switch_orphans`): its function jumps
+through a register and holds a block nothing is seen to reach. That was so of the program above
+and of nothing else in five images built here, the largest of 5,171 functions. `verify` reports
+such a jump as UNREAD, whatever the form, where three forms so far were found by a wrong value.
+
+`check-pe`: `gatherzero`, `testzero`, `roomgiven`, `jumpbefore`, `switchpicked`, `tableend`,
+`clearpair`, each failing before.
+
 ### Finding 419 -- random programs that pass values about
 
 **`tool/random_programs.py` makes C programs of five to ten functions** that hand 256-bit values to

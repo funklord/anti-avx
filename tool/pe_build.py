@@ -7259,6 +7259,230 @@ table:	.long	1b - table, 2b - table, 1b - table
 """)
 
 
+# **A gather's index is named inside its address**, and was not counted as
+# read: zeroed by a 128-bit `vpxor`, its upper half went on holding 1.0f,
+# and element 4 came from four gigabytes away. Finding 420.
+PROGRAMS["gatherzero"] = (77, """
+	.text
+	.globl _start
+_start:
+	subq	$40, %rsp
+	vmovups	ones(%rip), %ymm1
+	vaddps	%ymm1, %ymm1, %ymm2
+	vpxor	%xmm1, %xmm1, %xmm1
+	vpcmpeqd %ymm0, %ymm0, %ymm0
+	leaq	val(%rip), %rax
+	vgatherdps %ymm0, (%rax,%ymm1,4), %ymm3
+	vextractf128 $1, %ymm3, %xmm2
+	vcvttss2si %xmm2, %eax
+	addq	$40, %rsp
+	ret
+func_end:
+	.fill	100, 2, 0x0b0f
+	.balign	32, 0xcc
+ones:	.float	1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0
+val:	.float	77.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0
+""")
+
+
+# **`vptest` names its last operand like a destination and reads it.** The
+# register was zeroed by a 128-bit `vpxor`, and the test found what its slot
+# still held. Finding 420.
+PROGRAMS["testzero"] = (77, """
+	.text
+	.globl _start
+_start:
+	subq	$40, %rsp
+	vmovups	ones(%rip), %ymm1
+	vaddps	%ymm1, %ymm1, %ymm2
+	vpxor	%xmm1, %xmm1, %xmm1
+	xorl	%eax, %eax
+	vptest	ones(%rip), %ymm1
+	sete	%al
+	imull	$77, %eax, %eax
+	addq	$40, %rsp
+	ret
+func_end:
+	.fill	100, 2, 0x0b0f
+	.balign	32, 0xcc
+ones:	.float	1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0
+""")
+
+
+# **The first window to want an instruction got it**, though it had another
+# choice: the store takes the move along or stands alone, and the
+# `vzeroupper` has a call behind it and needs the move. Finding 420.
+PROGRAMS["roomgiven"] = (77, """
+	.text
+	.globl _start
+_start:
+	subq	$72, %rsp
+	vmovups	val(%rip), %ymm0
+	vaddps	%ymm0, %ymm0, %ymm3
+	vmovaps	val(%rip), %xmm10
+	testq	%rsp, %rsp
+	je	2f
+	vcvttps2dq %ymm0, %ymm0
+	vcvtdq2ps %ymm0, %ymm0
+	vmovups	%ymm0, 0x20(%rsp)
+	vmovdqa	%xmm10, %xmm0
+	vzeroupper
+	call	3f
+2:	vaddss	0x30(%rsp), %xmm0, %xmm0
+	vextractf128 $1, %ymm3, %xmm3
+	vaddss	%xmm3, %xmm0, %xmm0
+	vcvttss2si %xmm0, %eax
+	addq	$72, %rsp
+	ret
+	.balign	16
+3:	vaddss	%xmm0, %xmm0, %xmm0
+	ret
+func_end:
+	.fill	100, 2, 0x0b0f
+	.balign	32, 0xcc
+val:	.float	36.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0
+""")
+
+
+# **Four bytes between a jump and a jump's target**, and nothing to take
+# along but the jump before, which either leaves or falls in. Finding 420.
+PROGRAMS["jumpbefore"] = (77, """
+	.text
+	.globl _start
+_start:
+	subq	$40, %rsp
+	vmovups	val(%rip), %ymm0
+	vxorps	%xmm6, %xmm6, %xmm6
+	xorl	%eax, %eax
+	testq	%rsp, %rsp
+	je	1f
+	vcvtpd2ps %ymm0, %xmm6
+1:	testl	%eax, %eax
+	jne	2f
+	vcvtpd2ps %ymm0, %xmm6
+2:	vhaddps	%xmm6, %xmm6, %xmm6
+	vhaddps	%xmm6, %xmm6, %xmm6
+	vcvttss2si %xmm6, %eax
+	addq	$40, %rsp
+	ret
+func_end:
+	.fill	100, 2, 0x0b0f
+	.balign	32, 0xcc
+val:	.double	7.0, 20.0, 40.0, 10.0
+""")
+
+
+# **The entry a constant picks, read through the table's register**, and the
+# sum far above the jump: gcc again. Neither the case nor what it reads was
+# tied to the block before it, and %ymm7 kept the upper half that a move of
+# %xmm7 had cleared. Finding 420.
+PROGRAMS["switchpicked"] = (77, """
+	.text
+	.globl _start
+_start:
+	subq	$40, %rsp
+	vmovups	val(%rip), %ymm7
+	vaddps	%ymm7, %ymm7, %ymm3
+	leaq	table(%rip), %rcx
+	movslq	(%rcx), %rdx
+	vmovups	val(%rip), %xmm7
+	addq	%rcx, %rdx
+	.fill	36, 2, 0xc189		/* mov %eax,%ecx: no padding */
+	jmp	*%rdx
+	.balign	16
+1:	jmp	3f
+2:	ud2
+	.balign	16
+3:	vaddps	%ymm7, %ymm7, %ymm2
+	vextractf128 $1, %ymm2, %xmm2
+	vcvttss2si %xmm2, %eax
+	addl	$77, %eax
+	addq	$40, %rsp
+	ret
+func_end:
+	.fill	100, 2, 0x0b0f
+	.balign	32, 0xcc
+val:	.float	1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0
+table:	.long	1b - table, 2b - table, 3b - table
+""")
+
+
+# **A table ends where the next begins.** An entry of the second, added to
+# the first's address, names an instruction in the leaf's middle as well,
+# where the leaf was cut in two. Its first half stayed VEX. Finding 420.
+PROGRAMS["tableend"] = (77, """
+	.text
+	.globl _start
+_start:
+	subq	$40, %rsp
+	xorl	%ecx, %ecx
+	leaq	first(%rip), %rax
+	movslq	(%rax,%rcx,4), %rdx
+	addq	%rax, %rdx
+	jmp	*%rdx
+2:	ud2
+	.balign	16
+1:	call	leaf
+	call	next
+	vcvttss2si %xmm0, %eax
+	addq	$40, %rsp
+	ret
+func_end:
+	.fill	16, 1, 0xcc
+	.balign	32, 0xcc
+leaf:
+	vmovss	val(%rip), %xmm1
+	vaddss	%xmm1, %xmm1, %xmm0
+inside:	vsubss	one(%rip), %xmm0, %xmm0
+	ret
+next:
+	leaq	second(%rip), %r8
+	movslq	(%r8,%rcx,4), %r9
+	addq	%r8, %r9
+	jmp	*%r9
+	.skip	inside + 64 - ., 0x90
+3:	ret				/* 64 bytes past `inside` */
+	.fill	16, 1, 0x06		/* not an instruction, nor padding */
+	.balign	32, 0xcc
+val:	.float	39.0
+one:	.float	1.0
+first:	.rept	8
+	.long	1b - first, 2b - first
+	.endr
+second:	.long	3b - second, 3b - second, 3b - second
+""")
+
+
+# **Two that must each clear a slot, side by side**, between labels: neither
+# could ride with the other, though `whole` clears for both in one frame.
+# Finding 420.
+PROGRAMS["clearpair"] = (77, """
+	.text
+	.globl _start
+_start:
+	subq	$40, %rsp
+	vmovups	val(%rip), %ymm6
+	vmovups	val(%rip), %ymm7
+	vaddps	%ymm6, %ymm7, %ymm1
+	movl	$77, %edx
+	testq	%rsp, %rsp
+	je	2f
+	vcvtpd2ps %ymm1, %xmm6
+	vmovd	%edx, %xmm7
+2:	vorps	%ymm6, %ymm7, %ymm0
+	vextractf128 $1, %ymm0, %xmm0
+	vmovd	%xmm0, %eax
+	vmovd	%xmm7, %ecx
+	addl	%ecx, %eax
+	addq	$40, %rsp
+	ret
+func_end:
+	.fill	100, 2, 0x0b0f
+	.balign	32, 0xcc
+val:	.float	1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0
+""")
+
+
 PROGRAMS["clearheld"] = (77, """
 	.text
 	.globl _start
