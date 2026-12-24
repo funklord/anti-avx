@@ -14190,6 +14190,27 @@ number that is easy to compute is not thereby the number the claim needs.
 **`make check` was green throughout.** Nothing in the suite exercises a borrowing run with a
 clashing passenger, which is why the fixture had to come from outside it.
 
+### Finding 416 -- neighbours done on values in memory share what they save
+
+**ggml's q4_0 `mul_mat` spent its time putting registers back.** Ten instructions in a row went
+through `whole`, the lowering of last resort, and each saved six general registers, three
+vector ones and the flags, and restored them all, `popf` included, for the next to save again;
+of 304 instructions in the hottest stub, some thirty did the work. A run of neighbours now
+saves once, and only what one of them touches: it is lowered twice, the first time to see
+which that is. An operation that takes its operands sixteen bytes at a time reads them where
+they are, in the register or its slot, instead of copying them to the frame first. And
+`vpermilps` by an immediate is `shufps`, and `vcvtph2ps` four numbers at a time with no
+branches.
+
+| `mul_mat`, 1024 x 256 by 16, one thread | f16 | q8_0 | q4_0 |
+|---|---|---|---|
+| before | 9.1 ms | 5.3 ms | 8.9 ms |
+| now | 6.4 ms | 3.7 ms | 3.6 ms |
+| ggml built for SSE4.2 | 6.8 ms | 1.7 ms | 1.4 ms |
+
+Its q4_K, q5_K, q6_K and q2_K run at 1.3 to 2 ms rewritten and 4 to 6 built for SSE4.2.
+`check-forms`: 5,278 forms, none wrong, each way.
+
 ### Finding 415 -- a short site takes the jump after it along
 
 **Three of LAME's `vzeroupper` and a `vsqrtss` of Opus still stood**, each short and with
@@ -14224,7 +14245,7 @@ this Westmere against 4.9 with one 16-byte store, 10 with other work in between.
 the general-purpose register is what is left where there is none. Slots written in halves go
 from 497 to 43 in Stockfish and 2,034 to 92 in ggml, and the stubs get shorter. Stockfish's
 bench took 4.21 s of processor time against 4.34, the median of seven, 3.60 against 3.84 at
-best, the same nodes. **ggml's `mul_mat` did not move**: what costs there is something else.
+best, the same nodes. **ggml's `mul_mat` did not move**: what costs there is Finding 416.
 
 ### Finding 413 -- three faults a corpus of Haswell builds found
 

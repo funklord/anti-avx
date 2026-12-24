@@ -12,8 +12,9 @@ slot. It is slow beside a shuffle and it is right, which for an
 instruction that would otherwise fault is the better end of that trade;
 the ones compilers write in loops have lowerings of their own.
 
-**Everything it uses it puts back**: six general registers, three vector
-ones and the flags, all kept in the frame. So it asks nothing of the site,
+**Everything it uses it puts back**: up to six general registers, three
+vector ones and the flags, all kept in the frame, once for a run of
+neighbours. So it asks nothing of the site,
 and since every one of these is a three-byte-VEX instruction, at least five
 bytes long, nothing of its neighbours either.
 
@@ -52,9 +53,24 @@ class Value(scalar.Code):
 	def __init__(self, at, fused=None):
 		super().__init__(at)
 		self.fused = fused
+		# Which of the saved registers have been named, general and vector.
+		self.touched, self.vectors = set(), set()
+		# Values not written to the frame because their register or slot
+		# still has them, and what was last saved, from which and to where.
+		self.lent, self.same = {}, None
+
+	def op(self, opcode, reg, rm, width=64, immediate=b"", prefix=b""):
+		self.touched |= {reg} | (rm.registers() if isinstance(rm, Memory)
+		                         else {rm})
+		super().op(opcode, reg, rm, width, immediate, prefix)
 
 	def vector(self, opcode, register, rm, prefix=b""):
-		self.op(b"\x0f" + opcode, register, rm, 32, prefix=prefix)
+		"""A vector instruction, whose `register` is not a general one."""
+		self.vectors |= {register} if isinstance(rm, Memory) \
+			else {register, rm}
+		if isinstance(rm, Memory):
+			self.touched |= rm.registers()
+		super().op(b"\x0f" + opcode, register, rm, 32, prefix=prefix)
 
 	def branch(self, opcode):
 		"""With four bytes to say how far: an element can run past 127."""
@@ -67,10 +83,17 @@ class Value(scalar.Code):
 			struct.pack_into("<i", self.out, at - 4, len(self.out) - at)
 
 	def load(self, register, rm):
-		self.vector(b"\x10", register, rm)		# movups
+		place = place_of(rm)
+		if place is not None:
+			if self.same == (register, place, len(self.out)):
+				return
+			rm = self.lent.get(place, rm)
+		self.vector(b"\x10" if isinstance(rm, Memory) else b"\x28",
+		            register, rm)			# movups, movaps
 
 	def save(self, register, rm):
 		self.vector(b"\x11", register, rm)
+		self.same = register, place_of(rm), len(self.out)
 
 	def move_stack(self, amount):
 		self.out += b"\x48\x8d\xa4\x24" + struct.pack("<i", amount)
@@ -83,6 +106,12 @@ class Value(scalar.Code):
 
 	def test_sign(self, rm):
 		self.op(b"\x83", 7, rm, 32, b"\0")		# cmpl $0,rm
+
+
+def place_of(rm):
+	"""Where in the frame an operand is, or None if it is not."""
+	return rm.disp + FRAME if isinstance(rm, Memory) and rm.base == RSP \
+		and rm.index is None and rm.disp < 0 else None
 
 
 def plus(memory, more):
@@ -158,14 +187,17 @@ def permute_quads(code, site):
 def permute_in_lane(code, site):
 	"""`vpermilps` and `vpermilpd`, by an immediate or by a register."""
 	size = 4 if site.mnemonic.endswith("s") else 8
+	if site.immediate is not None:
+		for at in each(site, 16):
+			code.load(0, frame(B + 16 * at))
+			code.vector(b"\xc6", 0, 0,
+			            prefix=b"" if size == 4 else b"\x66")	# shufps, shufpd
+			code.out.append(site.immediate if size == 4
+			                else site.immediate >> 2 * at & 3)
+			code.save(0, frame(D + 16 * at))
+		return
 	for i in each(site, size):
 		lane = size * i // 16 * 16
-		if site.immediate is not None:
-			pick = site.immediate >> 2 * (i % 4) & 3 if size == 4 \
-				else site.immediate >> i & 1
-			code.copy(frame(B + lane + size * pick), frame(D + size * i),
-			          8 * size)
-			continue
 		code.move(frame(B + size * i), RAX, 32)
 		# A quadword is picked by bit 1, which is already eight bytes when
 		# scaled by four.
@@ -314,6 +346,7 @@ def test_bits(code, site):
 		code.alu(0x09, R8, RCX, 64)
 		code.alu(0x31, R8, RAX, 64)			# b & ~a
 		code.alu(0x09, RAX, RDX, 64)
+	code.touched.add(R8)
 	code.op(b"\x81", 4, frame(FLAGS), 32, struct.pack("<i", ~0x8D5))
 	for register, flag in ((RCX, 0x40), (RDX, 0x01)):
 		code.alu(0x85, register, register, 64)
@@ -322,41 +355,69 @@ def test_bits(code, site):
 		code.land(some)
 
 
+def fill(code, register, value):
+	"""`value` in every dword of a vector register."""
+	code.load_constant(value, RAX)
+	code.vector(b"\x6e", register, RAX, prefix=b"\x66")		# movd
+	code.touched.add(RAX)
+	code.vector(b"\x70", register, register, prefix=b"\x66")	# pshufd
+	code.out.append(0)
+
+
 def widen_half_float(code, site):
-	"""`vcvtph2ps`, in integers, so nothing rests on MXCSR."""
-	for i in each(site, 4):
-		code.op(b"\x0f\xb7", RAX, frame(B + 2 * i), 32)
-		code.move(RAX, R8, 32)
-		code.op(b"\x81", 4, R8, 32, struct.pack("<I", 0x8000))
-		code.op(b"\xc1", 4, R8, 32, b"\x10")			# the sign
-		code.op(b"\x81", 4, RAX, 32, struct.pack("<I", 0x7FFF))
-		code.op(b"\x81", 7, RAX, 32, struct.pack("<I", 0x7C00))
-		special = code.branch(JAE)
-		code.op(b"\x81", 7, RAX, 32, struct.pack("<I", 0x400))
-		normal = code.branch(JAE)
-		code.op(b"\x0f\xbd", RDX, RAX, 32)			# bsr
-		zero = code.branch(JZ)
-		# Its top bit, at p, is worth 2^(p - 24).
-		code.load_constant(23, RCX)
-		code.alu(0x29, RDX, RCX, 32)
-		code.shift(4, RAX, 32)
-		code.constant(0, 102, RDX, 32)
-		code.op(b"\xc1", 4, RDX, 32, b"\x17")
-		code.alu(0x01, RDX, RAX, 32)
-		small = code.branch(JMP)
-		code.land(normal)
-		code.op(b"\xc1", 4, RAX, 32, b"\x0d")
-		code.op(b"\x81", 0, RAX, 32, struct.pack("<I", 112 << 23))
-		usual = code.branch(JMP)
-		code.land(special)
-		code.op(b"\xc1", 4, RAX, 32, b"\x0d")
-		code.op(b"\x81", 1, RAX, 32, struct.pack("<I", 0x7F800000))
-		code.op(b"\xf7", 0, RAX, 32, struct.pack("<I", 0x7FFFFF))	# test
-		infinite = code.branch(JZ)
-		code.op(b"\x81", 1, RAX, 32, struct.pack("<I", 0x400000))
-		code.land(zero, small, usual, infinite)
-		code.alu(0x09, R8, RAX, 32)
-		code.store(RAX, frame(D + 4 * i), 32)
+	"""`vcvtph2ps`, four at a time and exactly, so nothing rests on MXCSR.
+
+	A number is its bits moved up and its exponent's bias changed. One too
+	small to have an exponent is its mantissa, an integer, times 2^-24, and
+	the one instruction that rounds has nothing to round.
+	"""
+	def each_dword(opcode, register, rm):
+		code.vector(opcode, register, rm, prefix=b"\x66")
+
+	def shift(register, extension, by):
+		code.vector(b"\x72", extension, register, prefix=b"\x66")
+		code.out.append(by)
+	left, right = 6, 2
+	for at in each(site, 16):
+		each_dword(b"\x38\x33", 0, frame(B + 8 * at))		# pmovzxwd
+		code.save(0, frame(A))
+		shift(0, left, 17)
+		shift(0, right, 17)					# without the sign
+		code.save(0, frame(C))
+		# Infinities and NaNs, whose exponent goes up twice as far, and
+		# the NaNs, which are made quiet.
+		fill(code, 1, 0x7BFF)
+		each_dword(b"\x6f", 2, 0)
+		each_dword(b"\x66", 2, 1)				# pcmpgtd
+		fill(code, 1, 112 << 23)
+		each_dword(b"\xdb", 2, 1)				# pand
+		each_dword(b"\xfe", 2, 1)				# paddd
+		shift(0, left, 13)
+		each_dword(b"\xfe", 2, 0)
+		fill(code, 1, 0x7C00 << 13)
+		each_dword(b"\x66", 0, 1)
+		fill(code, 1, 0x400000)
+		each_dword(b"\xdb", 0, 1)
+		each_dword(b"\xeb", 2, 0)				# por
+		# The small ones, and zero.
+		code.load(0, frame(C))
+		code.vector(b"\x5b", 0, 0)				# cvtdq2ps
+		fill(code, 1, 0x33800000)				# 2^-24
+		code.vector(b"\x59", 0, 1)				# mulps
+		code.save(0, frame(C + 16))
+		fill(code, 0, 0x400)
+		code.load(1, frame(C))
+		each_dword(b"\x66", 0, 1)				# is it small
+		each_dword(b"\x6f", 1, 0)
+		each_dword(b"\xdf", 0, 2)				# pandn
+		code.load(2, frame(C + 16))
+		each_dword(b"\xdb", 1, 2)
+		each_dword(b"\xeb", 0, 1)
+		code.load(1, frame(A))
+		shift(1, right, 15)
+		shift(1, left, 31)
+		each_dword(b"\xeb", 0, 1)
+		code.save(0, frame(D + 16 * at))
 
 
 def narrow_to_half(code, site):
@@ -548,6 +609,7 @@ def take_signs(code, site):
 	for at in each(site, 16):
 		code.load(0, frame(B + 16 * at))
 		code.vector(opcode, RAX, 0, prefix=PREFIXES[site.vex["pp"]])
+		code.touched.add(RAX)
 		if at:
 			code.op(b"\xc1", 4, RAX, 32, bytes((bits,)))
 		code.alu(0x09, RAX, RCX, 32)
@@ -802,35 +864,87 @@ def lower(sites, at, stand_up, slot_at, fused=None):
 	"""
 	code = Value(at, fused)
 	code.move_stack(-FRAME)
-	for site in sites:
-		if callable(site):
-			code.out += site(code.at + len(code.out))
-		elif not lower_one(code, *site, stand_up, slot_at):
+	run = []
+	for site in [*sites, None]:
+		if site is not None and not callable(site):
+			run.append(site)
+			continue
+		if run and not lower_run(code, run, stand_up, slot_at):
 			return None
+		run = []
+		if site is not None:
+			code.out += site(code.at + len(code.out))
 	code.move_stack(FRAME)
 	assert code.depth == 0, "the frame was not given back"
 	return bytes(code.out)
 
 
-def lower_one(code, vex, encoding, mnemonic, address, flags_live, cleared,
-              stand_up, slot_at):
-	"""One instruction in the open frame, everything else left as it was."""
-	if mnemonic == "vzeroall":
-		zero_all(code, stand_up, slot_at)
-		return True
-	operation = operation_of(mnemonic, encoding)
-	if operation is None:
+def lower_run(code, run, stand_up, slot_at):
+	"""Neighbours in the open frame, everything else left as it was.
+
+	What they need put back is saved once for all of them, and each is
+	given the saved value where it names a register another one used. Done
+	twice: the first time finds out which registers those are, and whether
+	anything wrote the flags.
+	"""
+	operations = [operation_of(mnemonic, encoding)
+	              for _vex, encoding, mnemonic, *_rest in run]
+	if any(operation is None and mnemonic != "vzeroall" for operation,
+	       (_vex, _encoding, mnemonic, *_rest) in zip(operations, run)):
 		return False
+	tests = any(mnemonic in TESTS for _v, _e, mnemonic, *_rest in run)
+	flags = tests or any(site[4] for site in run) and any(
+		one is not None and writes_flags(one, site)
+		for one, site in zip(operations, run))
+	started = len(code.out)
+	general, vectors = SAVED, range(3)
+	for final in (False, True):
+		del code.out[started:]
+		code.touched, code.vectors, code.same = set(), set(), None
+		for register in general:
+			code.store(register, frame(GENERALS + 8 * SAVED.index(register)))
+		if flags:
+			code.out += b"\x9c\x58"			# pushfq; pop %rax
+			code.store(RAX, frame(FLAGS))
+			code.move(frame(GENERALS), RAX)
+		for register in vectors:
+			code.save(register, frame(VECTORS + 16 * register))
+		if not final:
+			code.touched, code.vectors = {RAX} if flags else set(), set()
+		# Which of the saved hold the program's value still. The block
+		# stands from the first that needs it.
+		kept, standing = set(general), False
+		for site, operation in zip(run, operations):
+			standing = lower_one(code, operation, *site, kept, standing,
+			                     stand_up, slot_at)
+		if not final:
+			general = [one for one in SAVED if one in code.touched]
+			vectors = sorted(code.vectors & {0, 1, 2})
+	for register in vectors:
+		code.load(register, frame(VECTORS + 16 * register))
+	if flags:
+		code.op(b"\xff", 6, frame(FLAGS), 32)			# pushq
+		code.out += b"\x9d"
+	for register in general:
+		code.move(frame(GENERALS + 8 * SAVED.index(register)), register)
+	return True
+
+
+def lower_one(code, operation, vex, encoding, mnemonic, address, _flags_live,
+              cleared, kept, standing, stand_up, slot_at):
+	"""One instruction of a run. Gives whether the block pointer stands."""
+	def stand():
+		code.out += stand_up(BLOCK, RDX, code.at + len(code.out))
+		code.touched |= {BLOCK, RDX}
+		kept.difference_update((BLOCK, RDX))
+	if operation is None:
+		if not standing:
+			stand()
+		zero_all(code, slot_at)
+		return True
 	gathers = operation is gather
 	site = Site(vex, encoding, mnemonic, address, gathers)
 	storing = operation is masked_store
-	for i, register in enumerate(SAVED):
-		code.store(register, frame(GENERALS + 8 * i))
-	code.out += b"\x9c\x58"					# pushfq; pop %rax
-	code.store(RAX, frame(FLAGS))
-	code.move(frame(GENERALS), RAX)
-	for i in range(3):
-		code.save(i, frame(VECTORS + 16 * i))
 	wide = 2 if site.wide else 1
 	memory = isinstance(site.rm, Memory)
 	# What goes where: (register, place, halves).
@@ -859,22 +973,52 @@ def lower_one(code, vex, encoding, mnemonic, address, flags_live, cleared,
 		           or (mnemonic in SHIFTS and operation is lane_wise)
 		           or operation is widen
 		           or mnemonic == "vcvtph2ps" else wide)]
+	code.lent = {}
+	lends = lends_whole(code, operation, site)
+
+	def give(place, source):
+		"""A half to the operation, where it is or in the frame."""
+		if lends:
+			code.lent[place] = source
+			return
+		if isinstance(source, Memory):
+			code.load(0, source)
+			source = 0
+		code.save(source, frame(place))
 	for register, place, _halves in reads:
-		code.save(register, frame(place))
+		if register < 3:
+			code.vectors.add(register)
+			give(place, frame(VECTORS + 16 * register))
+		else:
+			give(place, register)
 	if memory:
+		# The address is made of the program's registers.
+		for register in sorted(site.rm.registers() & set(SAVED)):
+			code.touched.add(register)
+			if register not in kept:
+				code.move(frame(GENERALS + 8 * SAVED.index(register)),
+				          register)
+				kept.add(register)
+				standing = standing and register != BLOCK
 		if gathers or storing or operation is masked_load or to_rm:
 			code.op(b"\x8d", R9, site.rm)			# lea
+			kept.discard(R9)
 		else:
 			read_memory(code, site, memory_size(site, operation, wide))
-	code.out += stand_up(BLOCK, RDX, code.at + len(code.out))
+	needs = cleared or any(halves == 2 for *_one, halves in reads) \
+		or not (to_rm and memory or storing or mnemonic in TESTS
+		        or operation is take_signs)
+	if needs and not standing:
+		stand()
+		standing = True
 	for register in sorted(cleared):
 		code.vector(b"\x57", 0, 0)
 		code.save(0, Memory(BLOCK, None, 0, slot_at(register)))
 	for register, place, halves in reads:
 		if halves == 2:
-			code.load(0, Memory(BLOCK, None, 0, slot_at(register)))
-			code.save(0, frame(place + 16))
+			give(place + 16, Memory(BLOCK, None, 0, slot_at(register)))
 	operation(code, site)
+	code.lent = {}
 	if mnemonic in PAST_CACHE or operation is take_signs \
 			or (operation is store_value and memory):
 		pass
@@ -887,34 +1031,52 @@ def lower_one(code, vex, encoding, mnemonic, address, flags_live, cleared,
 			if operation is shift_by_immediate else site.reg
 		if mnemonic == "vcvtps2ph" and not site.wide:
 			code.op(b"\xc7", 0, frame(D + 8), 64, struct.pack("<i", 0))
-		narrow = (to_rm and operation is not store_value) or not site.wide or mnemonic in NARROWING \
+		narrow = (to_rm and operation is not store_value) or not site.wide \
+			or mnemonic in NARROWING \
 			or (gathers and site.opcode & 1 and not site.vex["W"])
 		result(code, target, not narrow, slot_at)
 	if gathers:
 		half(code, None, A)
 		half(code, None, A + 16)
 		finish(code, site.vvvv, A, slot_at)
-	for i in range(3):
-		code.load(i, frame(VECTORS + 16 * i))
-	if flags_live or mnemonic in TESTS:
-		code.op(b"\xff", 6, frame(FLAGS), 32)			# pushq
-		code.out += b"\x9d"
-	for i, register in enumerate(SAVED):
-		code.move(frame(GENERALS + 8 * i), register)
-	return True
+	# An operation writes what it likes of these.
+	kept.difference_update((RAX, RCX, RDX, R8))
+	return standing
 
 
-def zero_all(code, stand_up, slot_at):
+# These take each half with a load of all sixteen bytes and write a register
+# only when they have read them all, so an operand can stay where it is.
+LENDS = frozenset((lane_wise, compare, shift_by_immediate, copy_value,
+                   store_value, store_past_cache, insert_half, extract_half,
+                   permute_halves, broadcast_half, blend_by_mask, take_signs))
+# And these leave the flags alone, with those.
+QUIET = LENDS - {take_signs} | {multiply_add, widen, permute_quads,
+                                blend_dwords, widen_half_float}
+
+
+def lends_whole(code, operation, site):
+	return operation in LENDS \
+		or (operation is permute_in_lane and site.immediate is not None) \
+		or (operation is multiply_add and (
+			code.fused is None or site.mnemonic.endswith("d")))
+
+
+def writes_flags(operation, site):
+	_vex, encoding, mnemonic, *_rest = site
+	return operation not in QUIET \
+		and not (operation is permute_in_lane
+		         and encoding[2 if encoding[0] == 0xC5 else 3] in (4, 5)) \
+		and not (operation is broadcast and mnemonic[-1] not in "bw")
+
+
+def zero_all(code, slot_at):
 	"""Every register and every slot, and nothing else changed."""
-	for register in (RDX, BLOCK):
-		code.store(register, frame(GENERALS + 8 * SAVED.index(register)))
-	code.out += stand_up(BLOCK, RDX, code.at + len(code.out))
 	for register in range(16):
 		code.vector(b"\x57", register, register)		# xorps
 	for register in range(16):
 		code.save(0, Memory(BLOCK, None, 0, slot_at(register)))
-	for register in (RDX, BLOCK):
-		code.move(frame(GENERALS + 8 * SAVED.index(register)), register)
+	for register in range(3):
+		code.save(0, frame(VECTORS + 16 * register))
 
 
 UNARY = frozenset(("vpermq", "vpermpd", "vcvtph2ps", "vpbroadcastb",
@@ -962,6 +1124,7 @@ def finish(code, register, place, slot_at):
 	code.load(0, frame(place + 16))
 	code.save(0, Memory(BLOCK, None, 0, slot_at(register)))
 	if register < 3:
+		code.vectors.add(register)
 		half_at = frame(VECTORS + 16 * register)
 		code.load(0, frame(place))
 		code.save(0, half_at)
