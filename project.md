@@ -14190,6 +14190,31 @@ number that is easy to compute is not thereby the number the claim needs.
 **`make check` was green throughout.** Nothing in the suite exercises a borrowing run with a
 clashing passenger, which is why the fixture had to come from outside it.
 
+### Finding 425 -- a filter that goes on where the fault was
+
+**A program that commits memory as it is touched printed 15613 for 13725.** Its `__except` has
+a filter that calls `VirtualAlloc` and returns `EXCEPTION_CONTINUE_EXECUTION`; Windows puts
+every register back and runs the faulting instruction again. The upper halves are in the
+thread's block in a rewrite, nobody puts that back, and the filter had used them: one
+`vzeroupper` in anything it calls is enough. No check could say so, since each stub is right.
+
+So the scope tables name a wrapper for each filter (`filter_wrapper`): it keeps the block's
+slots on its stack, and the `%gs` scratch a stub may have been in the middle of using, calls
+the filter, and puts them back. On the stack, a fault within the filter nests. An `__except`
+that runs loses nothing by it, the upper halves being dead there. The wrappers are whole
+functions behind the stubs, with a record each; `verify` builds them again and compares every
+byte, and the names in the scopes. Starfield has 21 functions with such tables.
+
+**Left: a vectored handler**, which is a pointer handed to `AddVectoredExceptionHandler` at
+run time. The README says so. gcc's thread library registers one in most static programs, for
+an exception that is a call, so a warning on the import would say nothing.
+
+Fixture `resumed.c` under `check-thrown`, which without the wrappers prints the wrong sums,
+and `verify` refuses that image. It imports what the `%gs` scratch needs, since the first
+wrapper that kept one did not build. Also: `index_placeholders` listed a displacement twice
+where the register was `%rdx` or `%r10`, 7,402 of 29,782 in Starfield, and the callback wrote
+those twice; once now.
+
 ### Finding 424 -- a window that has its length and leaves a site with nothing
 
 **Three of 600 throwing programs kept one VEX instruction** (30039, 30109, 30333). A window

@@ -1982,8 +1982,9 @@ check-random: anti-avx
 # rewrite prints what the source does with AVX2, or for `__try`, which Linux
 # has not, what `fixture/mingw/tried.want` says. And with the stubs' tables
 # left out `verify` has to refuse it, or the check has shown nothing.
-# Finding 423.
-THROWN = gcc clang microsoft try
+# Finding 423. `resume` goes on where it faulted, with a filter that uses the
+# upper halves in between: Finding 425.
+THROWN = gcc clang microsoft try resume
 THROWN_FLAGS = -O2 -mavx2 -static
 
 $(BUILD_DIR)/thrown-gcc.exe: fixture/mingw/thrown.cpp | $(BUILD_DIR)
@@ -2001,6 +2002,10 @@ $(BUILD_DIR)/thrown-try.exe: fixture/mingw/tried.c | $(BUILD_DIR)
 	clang --target=x86_64-w64-mingw32 -fms-extensions -O3 -mavx2 -static \
 		-w -s -o $@ $<
 
+$(BUILD_DIR)/thrown-resume.exe: fixture/mingw/resumed.c | $(BUILD_DIR)
+	clang --target=x86_64-w64-mingw32 -fms-extensions -O3 -mavx2 -static \
+		-w -s -o $@ $<
+
 $(BUILD_DIR)/thrown-native: fixture/mingw/thrown.cpp | $(BUILD_DIR)
 	g++ $(THROWN_FLAGS) -o $@ $<
 
@@ -2014,7 +2019,10 @@ check-thrown: anti-avx $(BUILD_DIR)/thrown-native \
 	want=$(BUILD_DIR)/thrown.want; at=$(BUILD_DIR)/thrown; \
 	timeout 120 qemu-x86_64 -cpu max $$at-native > $$want || exit 1; \
 	for one in $(THROWN); do \
+		said='handled otherwise'; \
 		[ $$one != try ] || want=fixture/mingw/tried.want; \
+		[ $$one != resume ] || { want=fixture/mingw/resumed.want; \
+			said='wrapper is not as built'; }; \
 		./anti-avx $$at-$$one.exe $$at-$$one-sse.exe > $$at.log 2>&1 || \
 			{ cat $$at.log; exit 1; }; \
 		$(WINE_ENV) timeout 120 wine $$at-$$one-sse.exe 2>/dev/null \
@@ -2023,17 +2031,18 @@ check-thrown: anti-avx $(BUILD_DIR)/thrown-native \
 			{ echo "check-thrown: $$one's exceptions go astray"; exit 1; }; \
 		objdump -d -j .text $$at-$$one.exe > $$at.asm; \
 		$(PYTHON) -c "import sys; sys.path.insert(0, 'tool'); \
-import detour; detour.HANDLER_RULE = False; \
+import detour; detour.HANDLER_RULE = detour.FILTER_RULE = False; \
 detour.main(sys.argv[1:])" apply $$at-$$one.exe $$at.asm $$at-off.exe \
 			> $$at.log 2>&1 || { cat $$at.log; exit 1; }; \
 		if $(PYTHON) tool/detour.py verify $$at-$$one.exe $$at-off.exe \
-				$$at.asm 2>&1 | grep -q 'handled otherwise'; then :; else \
+				$$at.asm 2>&1 | grep -q "$$said"; then :; else \
 			echo "check-thrown: verify let $$one's stubs go without tables"; \
 			exit 1; \
 		fi; \
 	done; \
 	echo "check-thrown: gcc's, clang's and Microsoft's C++ exceptions and"; \
-	echo "              __try pass through stubs, and verify asks for it"
+	echo "              __try pass through stubs, a filter resumes what"; \
+	echo "              faulted as it was, and verify asks for both"
 
 # **A DLL with no C runtime, whose rewrite stands a per-thread block up**,
 # built twice: with no TLS directory, so the rewrite adds one, and with an

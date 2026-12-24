@@ -129,7 +129,9 @@ scratch register can borrow sixteen bytes of stack for a few
 instructions, and the lowering for what SSE cannot express borrows 232: a
 memory fault inside that span reaches a handler in the same function with
 the frame that much off. No call runs there, so a C++ throw is not
-affected. Legacy SSE faults on a 16-byte memory operand that is not
+affected. The filter of a `__try` may repair a fault and go on where it was;
+a handler given to `AddVectoredExceptionHandler` that does so must not use
+256-bit code, or the upper halves it leaves are the program's. Legacy SSE faults on a 16-byte memory operand that is not
 16-byte aligned, where VEX did not care, so the rewrite loads the
 program's data first wherever it would otherwise name it that way, and
 the verifier refuses an image where it does not. The operands left are

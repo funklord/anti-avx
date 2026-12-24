@@ -1994,6 +1994,11 @@ EH_SEGMENT_RULE = True
 # `__C_specific_handler` handles get what those look them up by.
 # Finding 423.
 HANDLER_RULE = True
+# **And an `__except`'s filter leaves the upper halves as they were**, since
+# it may go on where the fault was. See `filter_wrapper`. Finding 425.
+FILTER_RULE = True
+# The `sub` that a wrapper opens with.
+FILTER_PROLOGUE = 7
 # {stub address: (window start, [(return in the stub, original return)])}
 # for every stub `build_stub` last built there, and the list the build in
 # progress appends its moved calls to. Finding 380.
@@ -16712,6 +16717,106 @@ def eh_segments(data, stubs, existing, at_rva):
 	return bytes(blob), replace, counts
 
 
+def filter_fields(data):
+	"""[(file offset, filter's rva)]: the scopes that name an `__except`'s
+	filter rather than say that it takes everything."""
+	out = []
+	for where, scopes in target_set.scope_tables(data).values():
+		for i, (_low, _high, handler, jump) in enumerate(scopes):
+			if jump and handler > 1:
+				out.append((where + 4 + 16 * i + 8, handler))
+	return sorted(out)
+
+
+def filter_frame():
+	"""What a wrapper allocates: its callee's home space, the slots, two
+	words of a stub's scratch, and eight that align it."""
+	return 32 + SLOT * tls_block_slots() + 16 + 8
+
+
+def filter_wrapper(at, target, tls, teb):
+	"""The function at `at` that calls the filter at `target` and leaves the
+	thread's slots as they were.
+
+	**A filter may mend what faulted and go on there**, and Windows then
+	puts every register back, the upper halves too. Here those are in the
+	thread's block, and the filter's own code had written over them: a
+	program that commits memory as it is touched went on with the filter's
+	numbers. So the slots, and the scratch a stub may have been in the
+	middle of using, are kept on the stack meanwhile, where a fault within
+	the filter nests. `teb` is the `%gs` offsets a stub saves at.
+	Finding 425.
+	"""
+	index_va, offset, _fill = tls
+	block, index = GPR_NUMBERS["r10"], GPR_NUMBERS["r11"]
+	out = bytearray(b"\x48\x81\xec") + struct.pack("<I", filter_frame())
+	for back in (False, True):
+		if back:
+			out += b"\xe8" + struct.pack("<i", target - (at + len(out) + 5))
+		for i, one in enumerate(teb):
+			# %gs:one to the stack through %r10, or back.
+			there = b"\x14\x25" + struct.pack("<I", one)
+			here = b"\x94\x24" + struct.pack(
+				"<I", 32 + SLOT * tls_block_slots() + 8 * i)
+			out += (b"\x4c\x8b" + here + b"\x65\x4c\x89" + there) if back \
+				else (b"\x65\x4c\x8b" + there + b"\x4c\x89" + here)
+		out += encode_tls_base(block, index, index_va, at + len(out))
+		for i in range(tls_block_slots()):
+			# movups between the block and the stack through %xmm0, which
+			# neither a filter's arguments nor its answer is in.
+			there = b"\x82" + struct.pack("<I", offset + SLOT * i)
+			here = b"\x84\x24" + struct.pack("<I", 32 + SLOT * i)
+			out += (b"\x0f\x10" + here + b"\x41\x0f\x11" + there) if back \
+				else (b"\x41\x0f\x10" + there + b"\x0f\x11" + here)
+	out += b"\x48\x81\xc4" + struct.pack("<I", filter_frame()) + b"\xc3"
+	return bytes(out)
+
+
+def filter_wrappers(data, code, start, tls):
+	"""({filter's rva: its wrapper's}, their code) for the stub section
+	`code`, whose wrappers begin at `start`. None are wanted where no stub
+	reaches for the block."""
+	if not FILTER_RULE or tls is None \
+			or struct.pack("<BI", 0x25, TEB_TLS_POINTER) not in code:
+		return {}, b""
+	base = pe_image.headers(data).image_base
+	teb = ()
+	if TEB_SCRATCH is not None:
+		low, high = teb_placeholders(code)
+		if low:
+			teb = (teb_scratch_offset(),) + (
+				(teb_scratch_offset() + 8,) if high else ())
+	wrapped, out = {}, bytearray()
+	for target in sorted({one for _at, one in filter_fields(data)}):
+		at = start + len(out)
+		wrapped[target] = at - base
+		out += filter_wrapper(at, base + target, tls, teb)
+	return wrapped, bytes(out)
+
+
+def wrapped_filters(original, patched, stubs, tls):
+	"""({wrapper's rva: filter's}, its first, what is wrong or None) of the
+	finished image, which has to hold what `filter_wrappers` makes for the
+	original, to the byte, and name it wherever a filter was named."""
+	fields = filter_fields(original)
+	names = [(struct.unpack_from("<I", patched, at)[0], target)
+	         for at, target in fields]
+	moved = [name for name, target in names if name != target]
+	vaddr, vsize, raddr, _rsize = stubs
+	first = min(moved, default=vaddr + vsize)
+	if not vaddr <= first <= vaddr + vsize:
+		return {}, vaddr + vsize, "a scope names a filter nowhere known"
+	code = patched[raddr:raddr + vsize]
+	base = pe_image.headers(patched).image_base
+	wrapped, want = filter_wrappers(original, code[:first - vaddr],
+	                                base + first, tls)
+	if code[first - vaddr:] != want:
+		return {}, first, "an exception filter's wrapper is not as built"
+	if any(name != wrapped.get(target, target) for name, target in names):
+		return {}, first, "a scope names another filter than it did"
+	return {at: target for target, at in wrapped.items()}, first, None
+
+
 def write_leb(value):
 	"""A DWARF ULEB128 number, of 64 bits, so that -1 is one too."""
 	value &= (1 << 64) - 1
@@ -16829,7 +16934,7 @@ def pad_segments(data, stubs, existing, at_rva, counts):
 	return bytes(blob), chains
 
 
-def scope_segments(data, stubs, existing, at_rva, counts):
+def scope_segments(data, stubs, existing, at_rva, counts, wrapped=()):
 	"""`__C_specific_handler`'s scopes for the stubs. Returns what
 	`pad_segments` does.
 
@@ -16858,6 +16963,8 @@ def scope_segments(data, stubs, existing, at_rva, counts):
 		blob += data[at:at + unwind.tail_offset + 4]
 		blob += struct.pack("<I", len(around))
 		for _low, _high, handler, jump in around:
+			if jump and handler in wrapped:
+				handler = wrapped[handler]
 			blob += struct.pack("<IIII", begin, end, handler, jump)
 		blob += data[behind:behind + COOKIE_DATA]
 		blob += b"\0" * (-len(blob) % 4)
@@ -16920,7 +17027,7 @@ def map_segments(data, stubs, existing, at_rva, counts):
 
 
 def stub_unwind(extents, prologues, image_base, existing, xdata_rva,
-                helpers=(), frames=(), chains=None):
+                helpers=(), frames=(), chains=None, filters=()):
 	"""Unwind data for every stub. Returns (xdata bytes, pdata bytes).
 
 	**A stub is a piece of the function it was cut out of, not a function.**
@@ -16995,6 +17102,13 @@ def stub_unwind(extents, prologues, image_base, existing, xdata_rva,
 		                     UWOP_ALLOC_SMALL | (size << 4))
 		xdata += b"\0\0"
 		for begin, end in helpers:
+			pdata.append((begin, end, xdata_rva + offset))
+	if filters:
+		offset = len(xdata)
+		xdata += struct.pack("<BBBBBBH", 1, FILTER_PROLOGUE, 2, 0,
+		                     FILTER_PROLOGUE, UWOP_ALLOC_LARGE,
+		                     filter_frame() // 8)
+		for begin, end in filters:
 			pdata.append((begin, end, xdata_rva + offset))
 	merged = sorted(existing + pdata)
 	out = bytearray()
@@ -21949,7 +22063,8 @@ def index_placeholders(blob):
 				break
 			out.append(start + 2)		# the displacement, not the opcode
 			start += 1
-	return sorted(out)
+	# %rdx and %r10 share a pattern, their high bit being in the prefix.
+	return sorted(set(out))
 
 
 def tls_pair_of(found):
@@ -23276,6 +23391,15 @@ def apply_all(binary, listing, output):
 		print(f"apply: {len(TAIL_SLOTS):,} short site(s) jump through the end "
 		      f"of a window within reach")
 
+	# The wrappers come last in the blob, whole functions. Finding 425.
+	filters_at = len(blob)
+	wrapped, code = filter_wrappers(bytes(data), bytes(blob),
+	                                stub_base + filters_at, tls_here)
+	blob += code
+	if wrapped:
+		print(f"apply: {len(wrapped):,} exception filter(s) keep the "
+		      f"thread's slots for what they may resume")
+
 	# **Before the section is made, because both change the blob.** The
 	# table names every placeholder by RVA and the callback is appended
 	# after it, so neither can be written until the stub bytes are final
@@ -23399,9 +23523,9 @@ def apply_all(binary, listing, output):
 	chains = {}
 	if HANDLER_RULE:
 		told, plainly = Counter(), existing_pdata(image)
-		for build in (pad_segments, scope_segments):
+		for build, also in (pad_segments, ()), (scope_segments, (wrapped,)):
 			more, given = build(image, held, plainly,
-			                    xdata_rva + len(segments), told)
+			                    xdata_rva + len(segments), told, *also)
 			segments += more
 			chains.update(given)
 		more, given = map_segments(image, held, plainly,
@@ -23416,12 +23540,19 @@ def apply_all(binary, listing, output):
 	           for offset, length in fma_helper_extents()]
 	xdata, pdata = stub_unwind(extents, prologues, image_base, existing,
 	                           xdata_rva + len(segments), helpers, frames,
-	                           chains)
+	                           chains,
+	                           [(rva, rva + len(code) // len(wrapped))
+	                            for rva in sorted(wrapped.values())])
 	xdata = segments + xdata
 	# Not where no stub needs unwind data: see `header_problems`.
 	if xdata:
 		image, got = add_section(image, XDATA_NAME, xdata, UNWIND_FLAGS)
 		assert got == xdata_rva, "unwind section moved"
+	if wrapped:
+		image = bytearray(image)
+		for at, target in filter_fields(bytes(data)):
+			struct.pack_into("<I", image, at, wrapped[target])
+		image = bytes(image)
 	pdata_rva = next_section_rva(image)
 	image, got = add_section(image, PDATA_NAME, pdata, UNWIND_FLAGS)
 	# **The index section, last, and in a section of its own.** It holds
@@ -24050,8 +24181,25 @@ def verify(original, patched, listing=None):
 			      f"sorted, and covers every byte of stub past the "
 			      f"{helper_base()}-byte pool")
 
+	# **What wraps a filter is compared whole**, and is no stub: it is left
+	# out of what reads those, and its name in a scope is put back before
+	# the sections are compared. See `filter_wrapper`. Finding 425.
+	wrapped, filters_at, as_named = {}, None, bytearray(b)
+	if stubs is not None:
+		wrapped, filters_at, why = wrapped_filters(bytes(a), bytes(b), stubs,
+		                                           tls_for(original))
+		if why:
+			print(f"verify: FAILED -- {why}", file=sys.stderr)
+			problems += 1
+		elif wrapped:
+			print(f"verify: {len(wrapped):,} exception filter(s) keep the "
+			      f"thread's slots for what they may resume")
+			for at, target in filter_fields(bytes(a)):
+				struct.pack_into("<I", as_named, at, target)
+
 	vaddr, raddr, size = inplace.text_mapping(original)
-	tail_a, tail_b = a[raddr + size:], b[raddr + size:len(a)]
+	tail_a = a[raddr + size:]
+	tail_b = bytes(as_named[raddr + size:len(a)])
 	if tail_a == tail_b:
 		print("verify: every section after .text is byte-identical")
 	else:
@@ -24835,7 +24983,10 @@ def verify(original, patched, listing=None):
 
 	# `-w`, so an instruction is one line: a long one wrapped onto a second
 	# line left the alignment check below reading half its bytes.
-	done = subprocess.run(["objdump", "-d", "-w", "-j", ".avxsse", patched],
+	until = [] if not wrapped else [
+		f"--stop-address=0x{pe_image.headers(b).image_base + filters_at:x}"]
+	done = subprocess.run(["objdump", "-d", "-w", "-j", ".avxsse", *until,
+	                       patched],
 	                      capture_output=True, text=True, errors="replace")
 	stub_vex = sum(1 for line in done.stdout.splitlines()
 	               if len(line.split("\t")) >= 3
@@ -25057,7 +25208,7 @@ def verify(original, patched, listing=None):
 		loose, told = handler_check.handler_problems(
 			a, b, placed, returns_of(done.stdout, helper_call),
 			[row[0] + len(row[1]) for row in instructions
-			 if row[2].startswith("call")])
+			 if row[2].startswith("call")], wrapped)
 		if loose:
 			print(f"verify: FAILED -- {len(loose):,} stub(s) an exception "
 			      f"would be handled otherwise in", file=sys.stderr)

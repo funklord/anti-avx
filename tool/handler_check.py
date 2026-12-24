@@ -102,21 +102,26 @@ def state(image, at, back):
 	return found, fields, data[info + 28:info + 40]
 
 
-def scopes(image, at, address):
-	"""The `__try` blocks `__C_specific_handler` finds around `address`."""
+def scopes(image, at, address, wrapped=()):
+	"""The `__try` blocks `__C_specific_handler` finds around `address`, a
+	wrapped filter being the one it calls."""
 	count = struct.unpack_from("<I", image.data, at)[0]
 	held = [struct.unpack_from("<IIII", image.data, at + 4 + 16 * i)
 	        for i in range(count)]
-	return [one[2:] for one in held if one[0] <= address < one[1]]
+	return [(wrapped[one[2]] if one[2] in wrapped else one[2], one[3])
+	        for one in held if one[0] <= address < one[1]]
 
 
-def handler_problems(original, patched, placed, stub_calls, calls):
+def handler_problems(original, patched, placed, stub_calls, calls,
+                     wrapped=()):
 	"""`([(site, stub, what)], Counter)` over the placed windows.
 
 	`stub_calls` are the return addresses of the calls in the stub section
 	and `calls` those of the program's, both sorted. A call in a stub has to
 	be treated as one of the window's is, or, where the window has none, as
 	one of the function's: a stub may take calls along from elsewhere.
+	`wrapped` is {a filter's wrapper: the filter}, which `detour` compares
+	byte for byte.
 	"""
 	was, now = Unwinder(original), Unwinder(patched)
 	base = was.base
@@ -135,7 +140,7 @@ def handler_problems(original, patched, placed, stub_calls, calls):
 			wanted, rva = scopes(was, at, site - base), stub_at - base
 			while rva < stub_at - base + length:
 				piece = now.record(rva)
-				found = scopes(now, now.handler(piece)[1], rva)
+				found = scopes(now, now.handler(piece)[1], rva, wrapped)
 				if found != wanted:
 					problems.append((site, stub_at, "another __try"))
 				told["in a function with a __try"] += 1
