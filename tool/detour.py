@@ -16960,7 +16960,10 @@ def pad_segments(data, stubs, existing, at_rva, counts):
 				       else "calls nothing catches"] += 1
 				break
 		else:
-			# Not in the program's table either: `terminate` is right.
+			# Not in the program's table either: `terminate` is right, and
+			# takes a table without the call. The function's own, read
+			# from the stub's begin, may have a pad there. Finding 428.
+			held.setdefault((begin, primary), {})
 			counts["calls the table does not hold"] += 1
 	blob, chains = bytearray(), {}
 	for (begin, primary), calls in sorted(held.items()):

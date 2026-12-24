@@ -148,6 +148,9 @@ def handler_problems(original, patched, placed, stub_calls, calls,
 		held = was.handler(record) if record else None
 		if held is None:
 			continue
+		if borrows(now, now.record(stub_at - base))[1] \
+				!= borrows(was, record)[1]:
+			problems.append((site, stub_at, "another frame register"))
 		at = held[1]
 		info = pe_image.offset(original, struct.unpack_from(
 			"<I", original, at)[0])
@@ -158,8 +161,6 @@ def handler_problems(original, patched, placed, stub_calls, calls,
 				found = [one[2:] for one in scopes(
 					now, now.handler(piece)[1], rva)]
 				size, register = borrows(now, piece)
-				if register != borrows(was, record)[1]:
-					problems.append((site, stub_at, "another frame register"))
 				if found != [tuple(named(one, size, register & 15))
 				             for one in wanted]:
 					problems.append((site, stub_at, "another __try"))

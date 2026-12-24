@@ -1962,7 +1962,7 @@ SCALAR_SEEDS = 20000 20080
 THROWN_SEEDS = 30000 30024
 # What once failed and no fixture of `check-pe` holds. Finding 422.
 PAST_SEEDS = 10121 10278 10354 10732 10844 20105 20114 20359 20631 \
-             30039 30057 30065 30109 30145 30333
+             30039 30057 30065 30109 30145 30333 30762
 
 check-random: anti-avx
 	@command -v wine >/dev/null 2>&1 || \

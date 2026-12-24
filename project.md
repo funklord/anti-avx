@@ -14190,6 +14190,18 @@ number that is easy to compute is not thereby the number the claim needs.
 **`make check` was green throughout.** Nothing in the suite exercises a borrowing run with a
 clashing passenger, which is why the fixture had to come from outside it.
 
+### Finding 428 -- a table that says nothing is still a table
+
+Seed 30762 was refused: "a call another handler state holds". gcc's table left out one call,
+which nothing it calls may throw through, and that means `terminate`. A stub holding only
+that call was given no table, since there was nothing to put in one, so it kept the
+function's own. That is read from the begin of the record: 51 bytes into the stub is 51 bytes
+into the function, where another call's landing pad was. A throw there would have run a
+`catch` it was never under. Such a stub gets an empty table now. The seed is in `PAST_SEEDS`.
+
+`handler_check` also asks for the frame register (Finding 427) under every handler now, not
+only `__C_specific_handler`; a control without it is refused.
+
 ### Finding 427 -- where the frame is, to an `__except` in the same function
 
 **A fault inside a stub that had moved the stack killed a program that would have caught it.**
