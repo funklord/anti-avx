@@ -14190,6 +14190,22 @@ number that is easy to compute is not thereby the number the claim needs.
 **`make check` was green throughout.** Nothing in the suite exercises a borrowing run with a
 clashing passenger, which is why the fixture had to come from outside it.
 
+### Finding 424 -- a window that has its length and leaves a site with nothing
+
+**Three of 600 throwing programs kept one VEX instruction** (30039, 30109, 30333). A window
+that holds a branch target stopped once it had the bytes for its jump and its slots. In
+`vmovsldup; vmovups; vmovmskps`, the second a target and the instruction after the third
+another, the window from the first was long enough with the second; the third, four bytes of
+256-bit work, then had a window before it and a target after, and stayed.
+
+`forward_hammock` asks whether that is what it would leave, and if so for a window that ends
+one instruction further. Where that cannot be had it takes the first. Fixture `unitstranded`
+under `check-shadow-pe`: 77, and 29 without the rule. All three programs are whole now.
+
+**Left: two programs in some 1500** (21053, 21250). In one the short site is a `switch` case,
+in the other the target behind it is, and a window would need the table's entry changed. No
+image outside those programs has one, so the table stays as it is; the tool says LEFT.
+
 ### Finding 423 -- exceptions through a stub, under the handlers that were left
 
 **A C++ program built by gcc or clang ended in `terminate` where it should have caught.** A
@@ -14228,8 +14244,8 @@ What else those programs had:
 - Microsoft's C++ evaluates arguments from the right, so those programs are written not to
   show it. That was the generator's fault, and looked like the rewriter's.
 
-**Left: a short site between two others' windows, two in 300** (30039, 30109), as in 422. To
-take the window in front shorter was tried and helped none: it holds a target of its own.
+**A short site between a window and a target was left in three of 600**: Finding 424. To take
+the window in front shorter was tried and helped none, as it holds a target of its own.
 
 ### Finding 422 -- a register given back from another frame
 

@@ -347,7 +347,7 @@ check-shadow-pe:
 	            fmamem fma231 fma132 fmareg fmareg213 fmareg132 \
 	            fmasub fmaas fmasa fnmreg fnmmem blendv blendv0 blendvx0 \
 	            cmpconst cmpreg maskgpr pshufb1 fnm1 staleslot partslot \
-	            unaligned256 unalignedpark unalignedlane unalignedfma shiftreg loadopmem unalignedfnm tramp256 savedstash unithammock unitpassenger; do \
+	            unaligned256 unalignedpark unalignedlane unalignedfma shiftreg loadopmem unalignedfnm tramp256 savedstash unithammock unitpassenger unitstranded; do \
 		$(PYTHON) tool/pe_build.py sample $$name \
 			$(BUILD_DIR)/pe-$$name-320.exe 320 >/dev/null; \
 		objdump -d -j .text $(BUILD_DIR)/pe-$$name-320.exe \
@@ -1962,7 +1962,7 @@ SCALAR_SEEDS = 20000 20080
 THROWN_SEEDS = 30000 30024
 # What once failed and no fixture of `check-pe` holds. Finding 422.
 PAST_SEEDS = 10121 10278 10354 10732 10844 20105 20114 20359 20631 \
-             30057 30065 30145
+             30039 30057 30065 30109 30145 30333
 
 check-random: anti-avx
 	@command -v wine >/dev/null 2>&1 || \

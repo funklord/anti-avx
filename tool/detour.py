@@ -14884,6 +14884,36 @@ def short_jump(instructions, positions, one, target, ranges, islands):
 def forward_hammock(instructions, plain, index, blocked, sources, scope,
                     positions, ranges, islands, limit=4, home=None,
                     tls=None):
+	"""`hammock_from`, and one further where that leaves a site nowhere.
+
+	`vmovsldup; vmovups; vmovmskps`, a target at the second and one behind
+	the third: the window from the first had its length with the second, and
+	the third, four bytes of 256-bit work, had nothing before it or after.
+	So it goes along, if it can. Finding 424.
+	"""
+	how = instructions, plain, index, blocked, sources, scope, positions, \
+		ranges, islands
+	found = hammock_from(*how, limit=limit, home=home, tls=tls)
+	if found[0] is None:
+		return found
+	k = index + 1 + len(found[0])
+	if k + 1 >= len(instructions):
+		return found
+	at, encoding = instructions[k][:2]
+	last, after = found[0][-1], instructions[k + 1][0]
+	vex = inplace.decode_vex(encoding)
+	if at != last[0] + len(last[1]) or at in blocked or vex is None \
+			or not vex["L"] or len(encoding) >= 5 \
+			or after != at + len(encoding) or after not in blocked:
+		return found
+	more = hammock_from(*how, limit=limit + 1, home=home, tls=tls,
+	                    least=after - instructions[index][0])
+	return found if more[0] is None else more
+
+
+def hammock_from(instructions, plain, index, blocked, sources, scope,
+                 positions, ranges, islands, limit=4, home=None, tls=None,
+                 least=5):
 	"""(displaced, held, outer, slots) for a window from the site forward.
 
 	The site is short and its next instruction is a branch target. The
@@ -14900,7 +14930,7 @@ def forward_hammock(instructions, plain, index, blocked, sources, scope,
 	need = 5
 	k = index + 1
 	while True:
-		if end - address >= need and displaced:
+		if end - address >= max(need, least) and displaced:
 			break
 		if k >= len(instructions) or k - index > limit:
 			return None, "the window runs out before it is long enough"

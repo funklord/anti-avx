@@ -2229,6 +2229,62 @@ tls_directory:
 """)
 
 
+# **And one that would be left with nothing.** The window has its length with
+# the store, and the `vmovmskps` behind that is four bytes with a branch
+# target after it and somebody's window before: it faulted where it stood.
+# So the window goes one further. 64, and 5 for the signs of lanes 0 and 2,
+# and 8. Random program 30333. Finding 424.
+PROGRAMS["unitstranded"] = (77, """
+	.text
+	.globl _start
+_start:
+	subq	$136, %rsp
+	vzeroupper
+	leaq	source(%rip), %rsi
+	xorl	%edx, %edx
+	testl	%edx, %edx
+	je	site			/* taken */
+	vmovups	32(%rsi), %ymm0		/* the other arm, never run */
+	jmp	next			/* rel8: the join is a target */
+site:
+	vmovups	(%rsi), %ymm0		/* four bytes, a target */
+next:
+	vmovups	%ymm0, 32(%rsp)		/* six bytes, the join */
+	vmovmskps %ymm0, %eax		/* four bytes, and a target after */
+again:
+	addl	$4, %edx
+	cmpl	$8, %edx
+	jb	again
+	addl	%edx, %eax		/* 5 + 8 */
+	addl	48(%rsp), %eax		/* 64 */
+	addq	$136, %rsp
+	ret
+	.rept	40			/* no padding a rel8 could reach */
+	movl	$1, %edx
+	.endr
+func_end:
+	.p2align 5
+source:	.long 0x80000001, 2, 0x80000003, 4
+	.long 64, 6, 7, 8
+	.long 9, 9, 9, 9
+	.long 9, 9, 9, 9
+	.p2align 4
+tls_raw:
+	.long	0x55667788, 0x11223344
+	.long	0, 0
+tls_raw_end:
+tls_index:
+	.long	0
+	.long	0
+tls_callbacks:
+	.quad	0
+	.p2align 3
+tls_directory:
+	.quad	0, 0, 0, 0
+	.long	0, 0
+""")
+
+
 # **The same with no register to spare**, ggml-cpu's 0x1802bdc7e: the load
 # and the passenger store each borrow sixteen bytes of stack for their
 # block pointer, one after the other in the one stub, and the record spoke
