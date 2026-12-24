@@ -4166,10 +4166,11 @@ def window_gpr_free(home, start, window):
 
 
 def gprs_done(home, start, window):
-	"""{register: whether unseen}: those a window reads and is done with.
+	"""{register: its uses as a base}: those a window reads and is done with.
 
-	Unseen is as the base of an operand, or without being named at all: a
-	read `only_a_pointer` could not tell from the stub's own.
+	The uses are the displacements of operands it is the only register of,
+	which look like the stub's own reads of its block, and None where the
+	instruction does not name the register at all: see `only_a_pointer`.
 
 	Past the last instruction to name it such a register is dead, so what
 	the stub does from there on may have it. `window_gpr_free` says no,
@@ -4190,15 +4191,16 @@ def gprs_done(home, start, window):
 			return {}
 		hidden = gprs_implicit(mnemonic, operands)
 		named = gprs_named(operands or "") | hidden
-		based = hidden | {name for held in re.findall(r"\([^)]*\)", operands or "")
-		                  for name in gprs_named(held)}
 		for name in named & set(VOLATILE_GPRS):
-			done[name] = done.get(name, False) or name in based
-		done = {name: base for name, base in done.items()
+			uses = done.get(name, frozenset())
+			done[name] = None if name in hidden or uses is None else \
+				uses | {int(low or "0", 16) for low in re.findall(
+					r"(-?0x[0-9a-f]+)?\(%" + name + r"\)", operands or "")}
+		done = {name: uses for name, uses in done.items()
 		        if name not in live[at] or name in named}
 		at += 1
 	# Dead behind the last to name it, and so behind the window.
-	return {GPR_NUMBERS[name]: base for name, base in done.items()
+	return {GPR_NUMBERS[name]: uses for name, uses in done.items()
 	        if name not in live[at - 1]}
 
 
@@ -4211,6 +4213,11 @@ def window_borrow(home, start, window):
 	belongs to does not move `rsp` at all -- while the shadow's displacement
 	moves with `rsp`, so a window holding a `push` would restore from
 	somewhere the save never wrote. Finding 130.
+
+	**Nor may it hold the `add` that takes the frame down, not even last**:
+	what was saved before it is given back after it, from `rsp` as it is by
+	then, and a caller's xmm6 and xmm7 were read out of the caller's frame.
+	Finding 422.
 	"""
 	offset = borrow_offset(home, start)
 	if offset is None:
@@ -4218,6 +4225,14 @@ def window_borrow(home, start, window):
 	starts, ranges, _usable, state = home
 	i = bisect.bisect_right(starts, start) - 1
 	plain = state["plain"]
+	for position in range(bisect.bisect_left(plain, (start,)), len(plain)):
+		address, _encoding, mnemonic, operands = plain[position][:4]
+		if address >= start + window:
+			break
+		if mnemonic.startswith(("push", "pop", "leave")) \
+				or RSP_WRITTEN.search(operands or "") \
+				and not mnemonic.startswith(("cmp", "test")):
+			return None
 	if offset == 0:
 		# **Not where the window takes the frame down itself**: behind its
 		# `add $0x78,%rsp` that is the return address. Finding 421.
@@ -15333,6 +15348,7 @@ def collect(binary, listing, context=None):
 				candidates.append(lone)
 			else:
 				declined[address] = "a slot-clearing writer would not place"
+			if lone is None or lone[4] > len(encoding):
 				keep_late(address, unit_alone(
 					instructions, plain, index, blocked, home, ranges, scope,
 					tls_slot_offset))
@@ -16308,6 +16324,14 @@ def collect(binary, listing, context=None):
 				continue
 		candidates.append((start, encoding, operands, mnemonic, window,
 		                   displaced, scratch, preceding, strategy))
+		# **And a seat of its own, should another need its neighbour
+		# more**: a `vzeroupper` between a move and a call has only the
+		# move, which the `vcvtsi2ss` before it had taken. Finding 422.
+		if len(encoding) < 5 and window > len(encoding) \
+				and (strategy is None or strategy[0] == "spill") \
+				and inplace.covered_by(ranges, address, len(encoding)):
+			keep_late(address, (address, encoding, operands, mnemonic,
+			                    len(encoding), [], scratch, [], strategy))
 		# **A second way to seat it, from the site forward.** A window
 		# widened backwards starts on the instruction before the site, and
 		# a neighbour's window placed first often takes exactly that byte:
@@ -19140,21 +19164,31 @@ def switch_selftest():
 	# store there, and one while the frame stands.
 	taken = [(1, "add    $0x78,%rsp"), (2, "mov    %r11,0x0(%rsp)")]
 	below = [taken[0], (2, "lea    -0xe8(%rsp),%rsp"),
-	         (3, "movups %xmm6,0x10(%rsp)"), (4, "lea    0xe8(%rsp),%rsp")]
+	         (3, "movups %xmm6,0x10(%rsp)"), (4, "movups 0x10(%rsp),%xmm6"),
+	         (5, "lea    0xe8(%rsp),%rsp")]
+	# Saved before the frame is taken down, given back after; and before.
+	back = [(1, "movups %xmm6,(%rsp)"), (2, "add    $0x78,%rsp"),
+	        (3, "movups (%rsp),%xmm6")]
+	add, store = ("add", "$0x78,%rsp"), ("mov", "%r11,0x0(%rsp)")
 	for rows, down, theirs, want in (
-			(taken, False, set(), 2), (below, False, set(), None),
-			(taken, False, {"0x0(%rsp)"}, None),
-			(taken[1:], False, set(), None), (taken[1:], True, set(), 2)):
-		got = writes_over_return(rows, down, theirs)
+			(taken, False, [add], (2, "written")), (below, False, [add], None),
+			(taken, False, [add, store], None),
+			(taken[1:], False, [], None), (taken[1:], True, [], (2, "written")),
+			(back, False, [add], (3, "read")),
+			([back[0], back[2], back[1]], False, [add], None)):
+		got = stack_misused(rows, down, theirs)
 		if got != want:
 			failures += 1
-			print(f"selftest: writes_over_return gave {got}, want {want}",
+			print(f"selftest: stack_misused gave {got}, want {want}",
 			      file=sys.stderr)
 	# A register read, then lent; and read once more after that.
 	lent = [(1, "bsr    %eax,%edi"), (2, "mov    %gs:0x58,%rax"),
 	        (3, "mov    0x5a5a5a5a(%rax),%rax"), (4, "movups %xmm0,0x10(%rax)")]
-	for rows, want in ((lent, True), (lent + [(5, "bsr    %eax,%ecx")], False)):
-		if only_a_pointer(rows, 0) != want:
+	for rows, want in (
+			(lent, True), (lent + [(5, "bsr    %eax,%ecx")], False),
+			(lent + [(5, "movups (%rdi,%rax,4),%xmm0")], False),
+			(lent + [(5, "movups 0x28(%rax),%xmm0")], False)):
+		if only_a_pointer(rows, 0, {0x18}) != want:
 			failures += 1
 			print(f"selftest: only_a_pointer is not {want} of {rows[-1][1]}",
 			      file=sys.stderr)
@@ -23344,7 +23378,7 @@ def stub_gpr_problems(text, placed, home, base, size,
                       instructions, gaps=(), over=None):
 	"""Registers a stub clobbers that the site was still using.
 
-	`over`, a list, is given what `writes_over_return` finds as well.
+	`over`, a list, is given what `stack_misused` finds as well.
 
 	**The one class every other check in this file is blind to.** `verify`
 	reads decoding, VEX survival, stale upper halves and structure; none of
@@ -23502,25 +23536,19 @@ def stub_gpr_problems(text, placed, home, base, size,
 		if over is not None and home is not None:
 			i = bisect.bisect_right(home[0], site) - 1
 			inside = i >= 0 and site < home[1][i][1]
-			own = set()
-			for address in sites[lo_o:hi_o]:
-				last = (rows_by_site[address][1] or "").split("#")[0]
-				last = last.strip().rsplit(",", 1)[-1]
-				held = STUB_RSP_STORE.match("%x," + last)
-				if held:
-					where = int(held.group(1) or "0", 16)
-					own |= {last, f"0x{where + 16:x}(%rsp)"}
-			at = writes_over_return(
-				rows[lo:hi], inside and site in frame_down(home, i), own)
-			if at is not None:
-				over.append((site, stub_at, at))
+			wrong = stack_misused(
+				rows[lo:hi], inside and site in frame_down(home, i),
+				[rows_by_site[address] for address in sites[lo_o:hi_o]])
+			if wrong is not None:
+				over.append((site, stub_at) + wrong)
 		dead = set(window_gpr_free(home, site, window))
 		loose = written - preserved - dead - theirs
 		if loose:
 			done = gprs_done(home, site, window)
 			loose = {number for number in loose
-			         if done.get(number, True)
-			         or not only_a_pointer(rows[lo:hi], number)}
+			         if done.get(number) is None
+			         or not only_a_pointer(rows[lo:hi], number,
+			                               done[number])}
 		if loose:
 			problems.append((site, stub_at, sorted(loose)))
 	return problems
@@ -23528,63 +23556,105 @@ def stub_gpr_problems(text, placed, home, base, size,
 
 STUB_RSP_STEP = re.compile(r"^\$(-?0x[0-9a-f]+),%rsp$")
 STUB_RSP_LEA = re.compile(r"^(-?0x[0-9a-f]+)\(%rsp\),%rsp$")
-STUB_RSP_STORE = re.compile(r"^(?:%\w+|\$-?0x[0-9a-f]+),(-?0x[0-9a-f]+)?\(%rsp\)$")
+STUB_BASED = re.compile(
+	r"(-?0x[0-9a-f]+)?\(%(\w+)(?:,%(\w+)(?:,\d)?)?\)")
+STUB_RSP_AT = re.compile(r"(-?0x[0-9a-f]+)?\(%rsp\)")
 
 
-def writes_over_return(rows, down, theirs):
-	"""Where a stub writes what its function has at `(%rsp)`, or None.
+def rsp_after(mnemonic, operands):
+	"""How far an instruction raises `rsp`, by what is written of it."""
+	if mnemonic.startswith(("push", "pop")):
+		return -8 if mnemonic.startswith("push") else 8
+	step = STUB_RSP_STEP.match(operands)
+	if step and mnemonic.startswith(("add", "sub")):
+		return int(step.group(1), 16) * (
+			1 if mnemonic.startswith("add") else -1)
+	lea = STUB_RSP_LEA.match(operands) if mnemonic == "lea" else None
+	return int(lea.group(1), 16) if lea else 0
 
-	`rows` are `(address, text)`, `down` whether the frame is not up at the
-	site, and `theirs` the last operands of the program's own instructions
-	there. **Once the frame is down, or the stub itself takes it down, the
-	eight bytes at `(%rsp)` are a saved register or the return address.** A
-	stub may go below them, and to the caller's shadow above. Read from the
-	finished bytes, because the borrow had asked about the window's first
-	instruction and was made behind its `add $0x78,%rsp`. Pure. Finding 421.
+
+def stack_misused(rows, down, original):
+	"""`(address, what)` where a stub uses the stack as it must not, or None.
+
+	`rows` are the stub's `(address, text)`, `down` whether the frame is not
+	up at the site, and `original` the `(mnemonic, operands)` of the
+	program's own instructions there. Two rules, on addresses counted from
+	where `rsp` stood on the way in, so that a frame the stub opens or the
+	program's `add $0x78,%rsp` moves nothing but the count:
+
+	- once the frame is down, the eight bytes at `(%rsp)` are a saved
+	  register or the return address, and only the program writes them. A
+	  stub may go below, and to the caller's shadow above. Finding 421.
+	- **what a stub reads back it has written.** A register saved, the frame
+	  taken down, and the register given back came from the caller's frame.
+	  Finding 422.
+
+	Read from the finished bytes, because the borrow asks about the window
+	before there is a stub. Pure.
 	"""
-	level, top = 0, 0 if down else None
+	level, theirs = 0, set()
+	for mnemonic, operands in original:
+		operands = (operands or "").split("#")[0].strip()
+		if mnemonic != "lea":
+			for found in STUB_RSP_AT.finditer(operands):
+				low = level + int(found.group(1) or "0", 16)
+				theirs.update(range(low, low + 32))
+		level += rsp_after(mnemonic, operands)
+	level, top, kept = 0, 0 if down else None, set()
 	for at, body in rows:
 		mnemonic, _sp, operands = body.partition(" ")
 		operands = operands.split("#")[0].strip()
-		step, lea = STUB_RSP_STEP.match(operands), STUB_RSP_LEA.match(operands)
-		if mnemonic.startswith("push"):
-			level -= 8
-		elif mnemonic.startswith("pop"):
-			level += 8
-		elif step and mnemonic.startswith(("add", "sub")):
-			level += int(step.group(1), 16) * (
-				1 if mnemonic.startswith("add") else -1)
-		elif lea and mnemonic == "lea":
-			level += int(lea.group(1), 16)
-		else:
-			store = STUB_RSP_STORE.match(operands)
-			if store and top is not None \
-					and not mnemonic.startswith(("cmp", "test")) \
-					and operands.rsplit(",", 1)[1] not in theirs:
-				low = level + int(store.group(1) or "0", 16)
-				size = 16 if operands.startswith("%xmm") else 8
-				if low < top + 8 and top < low + size:
-					return at
+		moved = rsp_after(mnemonic, operands)
+		if moved:
+			level += moved
+			if mnemonic.startswith("push"):
+				kept.update(range(level, level + 8))
+			if level > (top or 0):
+				top = level
 			continue
-		if level > (top or 0):
-			top = level
+		found = STUB_RSP_AT.search(operands)
+		if not found or mnemonic.startswith(("lea", "nop")):
+			continue
+		low = level + int(found.group(1) or "0", 16)
+		if low in theirs:
+			continue
+		if operands.endswith("(%rsp)") and "," in operands \
+				and not mnemonic.startswith(("cmp", "test")):
+			size = 16 if "%xmm" in operands and not mnemonic.endswith(
+				("ss", "sd", "movd", "movq")) else 8
+			if top is not None and low < top + 8 and top < low + size:
+				return at, "written"
+			kept.update(range(low, low + size))
+		elif low >= 0 and low not in kept:
+			# The first byte, as a load may be wider than what it is for,
+			# and in the function's stack, as what a frame of the stub's
+			# own holds unset is cleared before it counts.
+			return at, "read"
 	return None
 
 
-def only_a_pointer(rows, number):
+def only_a_pointer(rows, number, uses=()):
 	"""Whether a stub, once it writes a register, has it for its block alone.
 
 	`rows` are `(address, text)`. From the first write on, the register may
 	be loaded with the thread's pointers and be the base of an operand;
-	anything else could be the program's own read of it, come too late.
-	Pure. Finding 421.
+	anything else could be the program's own read of it, come too late. So
+	could an operand with an index, and one the program has as well, whose
+	displacements are `uses`, or a part of it. Pure. Finding 421.
 	"""
 	begun = False
+	theirs = {low + part for low in uses for part in range(0, 32, 4)}
 	for _at, body in rows:
 		mnemonic, _sp, operands = body.partition(" ")
 		fields = inplace.split_operands(operands.split("#")[0].strip())
 		plain = [GPR_ALIASES.get(one[1:]) for one in fields
 		         if one.startswith("%") and one[1:] in GPR_ALIASES]
+		if begun:
+			for low, base, index in STUB_BASED.findall(operands):
+				if GPR_ALIASES.get(index) == number \
+						or GPR_ALIASES.get(base) == number and (
+							index or int(low or "0", 16) in theirs):
+					return False
 		if number not in plain:
 			continue
 		if mnemonic == "mov" and plain == [number] and len(fields) == 2 \
@@ -24646,13 +24716,15 @@ def verify(original, patched, listing=None):
 		                          stubs[1], instructions, gaps_run, over)
 		if over:
 			print(f"verify: FAILED -- {len(over):,} stub(s) write over a "
-			      f"return address or a saved register", file=sys.stderr)
-			for site, stub_at, at in over[:8]:
-				print(f"    site 0x{site:x}, stub 0x{stub_at:x}, at "
+			      f"return address or a saved register, or read back what "
+			      f"they did not save", file=sys.stderr)
+			for site, stub_at, at, what in over[:8]:
+				print(f"    site 0x{site:x}, stub 0x{stub_at:x}, {what} at "
 				      f"0x{at:x}", file=sys.stderr)
 			problems += 1
 		else:
-			print("verify: no stub writes at (%rsp) where the frame is down")
+			print("verify: no stub writes at (%rsp) where the frame is down, "
+			      "or reads back from the stack what it did not save")
 		if loose:
 			print(f"verify: FAILED -- {len(loose):,} stub(s) clobber a "
 			      f"general-purpose register the site was still using",

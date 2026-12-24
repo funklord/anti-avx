@@ -1956,6 +1956,8 @@ check-integers: $(BUILD_DIR)/integers-sse.exe $(BUILD_DIR)/integers-lzcnt.exe \
 RANDOM_SEEDS = 0 40
 WIDER_SEEDS = 10000 10080
 SCALAR_SEEDS = 20000 20080
+# What once failed and no fixture of `check-pe` holds. Finding 422.
+PAST_SEEDS = 10121 10278 10354 10732 10844 20105 20114 20359 20631
 
 check-random: anti-avx
 	@command -v wine >/dev/null 2>&1 || \
@@ -1964,7 +1966,8 @@ check-random: anti-avx
 	$(WINE_CANARY)
 	@trap '$(WINE_STOP)' EXIT; \
 	for seeds in "$(RANDOM_SEEDS)" "$(WIDER_SEEDS)" \
-		"$(SCALAR_SEEDS)"; do \
+		"$(SCALAR_SEEDS)" \
+		$(foreach seed,$(PAST_SEEDS),"$(seed) $$(($(seed) + 1))"); do \
 		$(WINE_ENV) python3 tool/random_programs.py $$seeds \
 			$(BUILD_DIR)/random || exit 1; \
 	done

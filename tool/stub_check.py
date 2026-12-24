@@ -223,6 +223,17 @@ def first_use(register, rows):
 	return NEITHER, ""
 
 
+def as_done(mnemonic, operands):
+	"""An instruction as the rewrite need do it: a blend of a register with
+	itself is a move, whatever the mask, and the stub never reads that.
+	Finding 422."""
+	fields = fields_of(operands)
+	if mnemonic.startswith("vblendv") and len(fields) == 4 \
+			and fields[1] == fields[2]:
+		return "vmovaps", ",".join(fields[2:])
+	return mnemonic, operands
+
+
 def stub_xmm_problems(text, placed, base, size, instructions, gaps=()):
 	"""`([(site, stub, register, reader)], Counter)` over the placed stubs.
 
@@ -263,7 +274,7 @@ def stub_xmm_problems(text, placed, base, size, instructions, gaps=()):
 		body = [row[1:] for row in rows[low:high]]
 		through, starts_at = leaving(instructions[first:after], after,
 		                             positions)
-		window_rows = [(row[2], row[3] or "")
+		window_rows = [as_done(row[2], row[3] or "")
 		               for row in through]
 		for register in sorted({int(n) for _m, operands in body
 		                        for n in NAMED.findall(operands)}):
@@ -317,6 +328,13 @@ def selftest():
 			text, [(0x100, 6, 0x1000, 0x28, 0)], 0x1000, 0x28, program)
 		if found != wanted:
 			print(f"selftest: a stub that {what}: {found}", file=sys.stderr)
+			failures += 1
+	for operands, wanted in (
+			("%xmm8,%xmm6,%xmm6,%xmm8", ("vmovaps", "%xmm6,%xmm8")),
+			("%xmm8,%xmm5,%xmm6,%xmm8", ("vblendvps",
+			                             "%xmm8,%xmm5,%xmm6,%xmm8"))):
+		if as_done("vblendvps", operands) != wanted:
+			print(f"selftest: as_done of {operands}", file=sys.stderr)
 			failures += 1
 	if not failures:
 		print("selftest: a stub's exit is asked about what is borrowed by "

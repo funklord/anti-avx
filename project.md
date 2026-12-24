@@ -14190,6 +14190,32 @@ number that is easy to compute is not thereby the number the claim needs.
 **`make check` was green throughout.** Nothing in the suite exercises a borrowing run with a
 clashing passenger, which is why the fixture had to come from outside it.
 
+### Finding 422 -- a register given back from another frame
+
+**A stub saved xmm6 and xmm7 at `(%rsp)`, took the program's `add $0x158,%rsp` along, and gave
+them back from `(%rsp)` as it was by then**: the caller's frame. Both are a caller's own on
+Windows, so a value held across the call was wrong, with no crash and no word from `verify`.
+Finding 421 had `window_borrow` ask where the frame stands before each instruction, and the
+`add` itself stands in a frame that is up. No window that moves `rsp` borrows at `(%rsp)` now.
+
+**`verify` counts the stack through every stub** (`stack_misused`), from where `rsp` stood on
+the way in: what a stub reads back from the function's stack it has written there, or the
+program had the operand itself; and nobody but the program writes at `(%rsp)` once the frame is
+down. Shown the tool without the repair it refused both seeds, one of them for two stubs that
+had made no difference to what was printed. An image of Starfield, of 17 December, has no stub
+that does either, by a search of its listing.
+
+What the same thousand seeds had besides:
+
+- a `vblendvps` of a register with itself is a move, and `verify` missed the read of its mask;
+- a register read as an index, then lent, was refused as one the program still reads (421);
+- a `vzeroupper` between a move and a call was left, the move gone to a `vcvtsi2ss` that could
+  have had a seat of its own: every short site is given one to fall back on.
+
+**One in 960 still leaves a site** (20996): a `vzeroupper` between a `bswap` and a call, the
+`bswap` taken by a move that clears a slot itself, and no window near long enough to lend its
+end. It is said as LEFT. `check-random` runs again the seeds that failed and have no fixture.
+
 ### Finding 421 -- random programs with the rest of an AVX2 baseline
 
 **Seeds from 20000 have BMI, LZCNT, MOVBE and F16C, and 64-bit numbers**, so that general
