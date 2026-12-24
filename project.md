@@ -14190,6 +14190,20 @@ number that is easy to compute is not thereby the number the claim needs.
 **`make check` was green throughout.** Nothing in the suite exercises a borrowing run with a
 clashing passenger, which is why the fixture had to come from outside it.
 
+### Finding 426 -- the last resort could not load one element
+
+**ggml-cpu-haswell.dll kept one instruction that would fault**, `0x18010e740`: a `vmovss` of
+four bytes at a loop's head, whose clearing of the upper half somebody reads, and behind it an
+FMA. The one is too short for a window and must clear a slot, so it is no passenger; the other
+borrows, so it is none either. `whole` takes two such neighbours in one frame, but had no
+`vmovss`. It has the loads of one element now, `vmovq` between registers, `vmovhps` and its
+kin, and `vcvtsi2ss` from 32 bits: the short ones that clear. The DLL is 65,705 to 54, all of
+those in code that nothing refers to.
+
+`check-forms --whole=first` holds the merging ones to qemu; with the merge left out it names
+18. The plain loads never come to `whole` there, which a halved `vmovsd` passing it showed, so
+the fixture `loadfma` has all three: 77, 29 without this, 249 with the half.
+
 ### Finding 425 -- a filter that goes on where the fault was
 
 **A program that commits memory as it is touched printed 15613 for 13725.** Its `__except` has

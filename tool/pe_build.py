@@ -2285,6 +2285,92 @@ tls_directory:
 """)
 
 
+# **A load that clears an upper half, before an FMA rounded once.** ggml-cpu's
+# 0x18010e740: the `vmovss` is four bytes at a loop's head, and the FMA after
+# it, which calls a helper under `--fma=exact`, rides in no window. Both are
+# done whole, in one. Then the same with `vmovsd` and `vmovq`. 72 and 84 come
+# of the products, less 79, and a lane of %ymm1's upper half adds nothing.
+# Finding 426.
+PROGRAMS["loadfma"] = (77, """
+	.text
+	.globl _start
+_start:
+	subq	$136, %rsp
+	vzeroupper
+	leaq	source(%rip), %rbx
+	leaq	16(%rbx), %r8
+	vxorps	%xmm0, %xmm0, %xmm0
+	vmovups	(%rbx), %ymm1
+	movl	$4, %eax
+	testl	%eax, %eax
+	je	past			/* never: but %ymm1 may be whole there */
+again:
+	vmovss	(%rbx), %xmm1		/* four bytes, a target */
+	vfmadd231ss (%r8), %xmm1, %xmm0	/* five */
+	decl	%eax
+	jne	again
+past:
+	vcvttss2si %xmm0, %ecx		/* 72 */
+	vmovups	%ymm1, 32(%rsp)
+	addl	52(%rsp), %ecx		/* 0, where source has 7 */
+	vxorps	%xmm0, %xmm0, %xmm0
+	leaq	double(%rip), %rsi
+	vmovups	(%rbx), %ymm1
+	movl	$2, %eax
+	testl	%eax, %eax
+	je	past2
+again2:
+	vmovsd	(%rsi), %xmm1		/* 3.0, its lower half 0 */
+	vfmadd231sd 8(%rsi), %xmm1, %xmm0
+	decl	%eax
+	jne	again2
+past2:
+	vmovups	%ymm1, 32(%rsp)
+	addl	52(%rsp), %ecx
+	vmovups	(%rbx), %ymm1
+	movl	$2, %eax
+	testl	%eax, %eax
+	je	past3
+again3:
+	vmovq	(%rsi), %xmm1		/* 3.0, its lower half 0 */
+	vfmadd231sd 8(%rsi), %xmm1, %xmm0
+	decl	%eax
+	jne	again3
+past3:
+	vmovups	%ymm1, 32(%rsp)
+	addl	52(%rsp), %ecx
+	vcvttsd2si %xmm0, %eax		/* four times 3 * 7 */
+	leal	-79(%rax,%rcx), %eax
+	addq	$136, %rsp
+	ret
+	.rept	40			/* no padding a rel8 could reach */
+	movl	$1, %edx
+	.endr
+func_end:
+	.p2align 5
+double:	.double 3.0, 7.0
+	.long 0, 0, 0, 0
+source:	.long 0x40000000, 2, 3, 4	/* 2.0 */
+	.long 0x41100000, 7, 7, 8	/* 9.0 */
+	.long 9, 9, 9, 9
+	.long 9, 9, 9, 9
+	.p2align 4
+tls_raw:
+	.long	0x55667788, 0x11223344
+	.long	0, 0
+tls_raw_end:
+tls_index:
+	.long	0
+	.long	0
+tls_callbacks:
+	.quad	0
+	.p2align 3
+tls_directory:
+	.quad	0, 0, 0, 0
+	.long	0, 0
+""")
+
+
 # **The same with no register to spare**, ggml-cpu's 0x1802bdc7e: the load
 # and the passenger store each borrow sixteen bytes of stack for their
 # block pointer, one after the other in the one stub, and the record spoke

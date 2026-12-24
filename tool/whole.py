@@ -1021,6 +1021,26 @@ def from_general(code, site):
 	code.copy(frame(B), frame(D), 64 if site.vex["W"] else 32)
 
 
+def lone_element(code, site):
+	"""`vmovss` and its kin from memory, and `vmovq` between registers:
+	an element with zeroes above."""
+	half(code, None, D)
+	code.copy(frame(B), frame(D), 32 if site.mnemonic == "vmovss" else 64)
+
+
+def merge_element(code, site):
+	"""An element, or half a register, put into the first source."""
+	code.load(0, frame(A))
+	if isinstance(site.rm, Memory) or site.mnemonic in INTEGER_IN:
+		source = frame(B)
+	else:
+		source = 1
+		code.load(1, frame(B))
+	code.vector(bytes((site.opcode,)), 0, source,
+	            prefix=PREFIXES[site.vex["pp"]])
+	code.save(0, frame(D))
+
+
 def store_past_cache(code, site):
 	"""`vmovntps` and its kin, as two of the SSE ones."""
 	for at in each(site, 16):
@@ -1105,6 +1125,16 @@ def operation_of(mnemonic, encoding):
 		return insert_element
 	if mnemonic in ("vmovd", "vmovq") and opcode == 0x6E:
 		return from_general
+	# The four-byte ones that clear an upper half as they load, which a
+	# site beside them may need to take along. Finding 426.
+	if mnemonic == "vmovq" and opcode == 0x7E:
+		return lone_element
+	if mnemonic in ("vmovss", "vmovsd") and opcode == 0x10:
+		return merge_element if encoding[at + 1] >= 0xC0 else lone_element
+	if mnemonic in HALVES_IN and opcode in (0x12, 0x16) \
+			or mnemonic in INTEGER_IN and not (
+				encoding[0] == 0xC4 and encoding[2] & 0x80):
+		return merge_element
 	return None
 
 
@@ -1114,6 +1144,12 @@ SCALARS = frozenset(f"v{name}{kind}" for kind in ("ss", "sd") for name in
                     ("add", "sub", "mul", "div", "min", "max", "sqrt",
                      "round")) | frozenset(("vcvtss2sd", "vcvtsd2ss",
                                             "vrcpss", "vrsqrtss"))
+
+
+# Eight bytes of a register replaced, and an integer made its low element.
+HALVES_IN = frozenset(("vmovhps", "vmovhpd", "vmovlps", "vmovlpd",
+                       "vmovhlps", "vmovlhps"))
+INTEGER_IN = frozenset(("vcvtsi2ss", "vcvtsi2sd", "vcvtsi2ssl", "vcvtsi2sdl"))
 
 
 # Those that write no vector register.
@@ -1287,13 +1323,14 @@ def lower_one(code, operation, vex, encoding, mnemonic, address, _flags_live,
 	elif mnemonic in TESTS:
 		reads += [(site.reg, A, wide)]
 	elif mnemonic not in UNARY and operation not in (
-			widen, take_signs, copy_value, shift_by_immediate, from_general):
+			widen, take_signs, copy_value, shift_by_immediate, from_general,
+			lone_element):
 		reads += [(site.vvvv, A, wide)]
 	if operation is multiply_add:
 		reads += [(site.reg, C, wide)]
 	if operation is blend_by_mask:
 		reads += [(site.immediate >> 4, C, wide)]
-	if operation is from_general and not memory:
+	if (operation is from_general or mnemonic in INTEGER_IN) and not memory:
 		held = site.rm
 		if held in SAVED:
 			code.touched.add(held)		# So that it is saved.
@@ -1434,6 +1471,8 @@ def memory_size(site, operation, wide):
 		return 4
 	if operation is from_general:
 		return 8 if site.vex["W"] else 4
+	if operation in (lone_element, merge_element):
+		return 4 if mnemonic == "vmovss" or mnemonic in INTEGER_IN else 8
 	if mnemonic in SHIFTS:
 		return 16
 	return READS.get(mnemonic, (8 if mnemonic == "vcvtph2ps" else 16) * wide)
