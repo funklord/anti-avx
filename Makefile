@@ -2236,9 +2236,13 @@ check-newer: fixture/mingw/newer.c | $(BUILD_DIR)
 	./anti-avx $(BUILD_DIR)/newer.exe $(BUILD_DIR)/newer-sse.exe \
 		> $(BUILD_DIR)/newer.log 2>&1 || \
 		{ cat $(BUILD_DIR)/newer.log; exit 1; }; \
-	grep -q "LEFT -- 6 VEX .* newer than AVX2" $(BUILD_DIR)/newer.log || \
-		{ echo "check-newer: the six it must leave are not reported"; \
-		  cat $(BUILD_DIR)/newer.log; exit 1; }; \
+	for said in "LEFT -- 7 VEX .* newer than AVX2" \
+		"LEFT -- 1 adcx, which faults" \
+		"LEFT -- 1 adox in functions .* newer than AVX2"; do \
+		grep -q "$$said" $(BUILD_DIR)/newer.log || \
+			{ echo "check-newer: it does not say \"$$said\""; \
+			  cat $(BUILD_DIR)/newer.log; exit 1; }; \
+	done; \
 	test "$$(objdump -d $(BUILD_DIR)/newer-sse.exe | \
 		grep -cE 'vfn?maddpd .*ymm.*ymm.*ymm.*ymm')" = 2 || \
 		{ echo "check-newer: AMD's FMA4 was rewritten"; exit 1; }; \

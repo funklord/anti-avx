@@ -14190,6 +14190,16 @@ number that is easy to compute is not thereby the number the claim needs.
 **`make check` was green throughout.** Nothing in the suite exercises a borrowing run with a
 clashing passenger, which is why the fixture had to come from outside it.
 
+### Finding 432 -- what has no VEX prefix was counted, not placed
+
+`verify` says of every VEX instruction left where it stands: in a table, beside AVX-512, in
+code nothing enters, or where it faults. Of `lzcnt`, `tzcnt`, `movbe`, `adcx` and `adox`,
+which carry no VEX prefix, the program gave a count over all of `.text` and "a DIFFERENT
+result for every input", so nobody could tell a wrong answer from a byte in code that never
+runs. They are placed the same way now, with the first address. The old count stands in for
+it under `--no-verify`. `check-newer` holds one `adcx` by itself and one `adox` beside
+AVX-VNNI, and wants each said apart.
+
 ### Finding 431 -- a tail two functions share
 
 `rav1e.dll` kept 17 live VEX, the head of dav1d's `cdef_find_dir` for 8-bit pixels. Assembly

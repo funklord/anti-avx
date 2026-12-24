@@ -51,6 +51,22 @@ MNEMONICS = frozenset(VEX_FORMS.values()) | frozenset(GROUP_17.values()) \
 	| frozenset(("lzcnt", "tzcnt", "movbe"))
 
 
+# **Instructions a CPU without AVX2 also lacks, and what a survivor does on
+# one.** This lowers them all but the two ADX ones, which no compiler writes
+# unasked; what is left is a site the rewriter could not place, and `tzcnt`
+# where the image holds nothing else of the kind.
+# Findings 382 and 392.
+LEFT_ALONE = {
+	"tzcnt": "runs as bsf: the same result unless the source is zero",
+	"lzcnt": "runs as bsr: a DIFFERENT result for every input",
+	"movbe": "faults", "adcx": "faults", "adox": "faults",
+	"andn": "faults", "bextr": "faults", "blsi": "faults",
+	"blsmsk": "faults", "blsr": "faults", "bzhi": "faults",
+	"pdep": "faults", "pext": "faults", "mulx": "faults",
+	"rorx": "faults", "sarx": "faults", "shlx": "faults", "shrx": "faults",
+}
+
+
 # Set by `--claim=avx2`. **Not in `MNEMONICS`**, which is what a baseline
 # licenses: whether an image holds one of those decides `tzcnt`.
 CLAIM = False

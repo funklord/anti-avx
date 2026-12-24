@@ -36,6 +36,21 @@ void fused_amd(__m256d *a, const __m256d *b)
 	*a = _mm256_add_pd(x, y);
 }
 
+/* Two carries of big-number code, which have no VEX prefix: one by itself, and
+ * one in a function that holds something newer as well. */
+__attribute__((noinline))
+void carry(unsigned long long *a, unsigned long long b)
+{
+	__asm__("adcxq %1, %0" : "+r"(*a) : "r"(b) : "cc");
+}
+
+__attribute__((noinline, target("avx2,avxvnni")))
+void carry_vnni(__m256i *a, unsigned long long *b)
+{
+	*a = _mm256_dpbusd_avx_epi32(*a, *a, *a);
+	__asm__("adoxq %1, %0" : "+r"(b[0]) : "r"(b[1]) : "cc");
+}
+
 int main(int argc, char **argv)
 {
 	__m256i a = _mm256_set1_epi32(argc + 4), b = _mm256_set1_epi32(3);
@@ -47,8 +62,11 @@ int main(int argc, char **argv)
 		vaes(&a, &b);
 	if (__builtin_cpu_supports("vpclmulqdq"))
 		carryless(&a, &b);
-	if (__builtin_cpu_supports("avxvnni"))
+	if (__builtin_cpu_supports("avxvnni")) {
 		vnni(&a, &b);
+		carry((unsigned long long *)&a, 1);
+		carry_vnni(&a, (unsigned long long *)&b);
+	}
 	if (__builtin_cpu_supports("avxvnniint8"))
 		vnni_int8(&a, &b);
 	if (__builtin_cpu_supports("avxvnniint16"))

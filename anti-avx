@@ -62,23 +62,9 @@ sys.path.insert(0, str(TOOL))
 
 import pe_image				# noqa: E402 -- the path is set just above
 import resync				# noqa: E402
+import scalar				# noqa: E402
 
 AMD64 = 0x8664
-
-# **Instructions a CPU without AVX2 also lacks, and what a survivor does on
-# one.** `tool/scalar.py` lowers them all but the two ADX ones, which no
-# compiler writes unasked; what is left here is a site the rewriter could
-# not place, and `tzcnt` where the image holds nothing else of the kind.
-# Findings 382 and 392.
-LEFT_ALONE = {
-	"tzcnt": "runs as bsf: the same result unless the source is zero",
-	"lzcnt": "runs as bsr: a DIFFERENT result for every input",
-	"movbe": "faults", "adcx": "faults", "adox": "faults",
-	"andn": "faults", "bextr": "faults", "blsi": "faults",
-	"blsmsk": "faults", "blsr": "faults", "bzhi": "faults",
-	"pdep": "faults", "pext": "faults", "mulx": "faults",
-	"rorx": "faults", "sarx": "faults", "shlx": "faults", "shrx": "faults",
-}
 
 
 def fail(message):
@@ -120,7 +106,8 @@ def run(step, command, log):
 
 
 def left_alone(image):
-	"""{mnemonic: count} for the `LEFT_ALONE` instructions in an image."""
+	"""{mnemonic: count} for `scalar.LEFT_ALONE`'s instructions in an image,
+	for a rewrite nothing verified. `verify` says where they are."""
 	found = {}
 	sweep = subprocess.Popen(["objdump", "-d", "-j", ".text", str(image)],
 	                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
@@ -130,7 +117,7 @@ def left_alone(image):
 		if len(parts) < 3:
 			continue
 		word = parts[2].split(None, 1)
-		if word and word[0] in LEFT_ALONE:
+		if word and word[0] in scalar.LEFT_ALONE:
 			found[word[0]] = found.get(word[0], 0) + 1
 	sweep.wait()
 	return found
@@ -338,9 +325,10 @@ def main(argv):
 				if line.startswith(("verify: VEX in .text", "verify: LEFT",
 				                    "verify: UNREAD")):
 					print("anti-avx: " + line[len("verify: "):])
-		for mnemonic, count in sorted(left_alone(output).items()):
-			print(f"anti-avx: left alone: {count} {mnemonic} -- "
-			      f"{LEFT_ALONE[mnemonic]}")
+		else:
+			for mnemonic, count in sorted(left_alone(output).items()):
+				print(f"anti-avx: left alone: {count} {mnemonic} -- "
+				      f"{scalar.LEFT_ALONE[mnemonic]}")
 		warn_beyond_text(output)
 		print(f"anti-avx: wrote {output}")
 		return 0

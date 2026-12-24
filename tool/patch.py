@@ -818,12 +818,14 @@ def verify(original, patched):
 	return 1 if problems else 0
 
 
-def disassemble(path, skip=frozenset(), integers=None):
+def disassemble(path, skip=frozenset(), integers=None, places=None):
 	"""(instruction start addresses, VEX start addresses) for .text.
 
 	`skip` is passed to `resync`: function starts the image no longer
 	begins an instruction at, on purpose. `integers`, a Counter, is given
-	how many of each of `scalar.MNEMONICS` there are.
+	how many of each of `scalar.MNEMONICS` there are, and `places`, a dict,
+	where those of `scalar.LEFT_ALONE` without a VEX prefix are:
+	{mnemonic: [address]}.
 
 	**A VEX start address is one that DECODES**, and until 2026-09-19 it was
 	any row whose first byte is `c4` or `c5`. A `(bad)` row has three
@@ -878,6 +880,9 @@ def disassemble(path, skip=frozenset(), integers=None):
 			mnemonic = parts[2].split(None, 1)[:1]
 			if mnemonic and mnemonic[0] in scalar.MNEMONICS:
 				integers[mnemonic[0]] += 1
+			if places is not None and address not in vex \
+					and mnemonic and mnemonic[0] in scalar.LEFT_ALONE:
+				places.setdefault(mnemonic[0], []).append(address)
 	if done.wait():
 		raise SystemExit(f"objdump failed on {path}: {done.returncode}")
 	return bounds, vex, undecoded

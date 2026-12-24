@@ -14536,7 +14536,7 @@ UNENTERED = []
 CODE_RANGES = []
 
 
-def report_left(addresses, instructions):
+def report_left(addresses, instructions, integers=()):
 	"""Say where the VEX instructions still in `.text` are.
 
 	**A count is not an answer**: 30 left of 50,289 was printed as 99.9%
@@ -14548,6 +14548,9 @@ def report_left(addresses, instructions):
 	function that holds AVX-512, or VEX newer than AVX2, it has made one:
 	nobody compiles those without, and every mask register move there is a
 	VEX instruction. Findings 402 and 408.
+
+	`integers` is {mnemonic: [address]} of what a CPU without AVX2 lacks as
+	well and no VEX prefix marks. Finding 432.
 	"""
 	def holding(ranges):
 		starts = [low for low, _high in ranges]
@@ -14563,21 +14566,30 @@ def report_left(addresses, instructions):
 	          if row[2] != "(bad)" and (
 	          row[1][:1] == b"\x62" or inplace.newer_than_avx2(row[1]))} \
 		- {None}
-	data, dead, wide, live = [], [], [], []
-	for address in sorted(addresses):
-		(data if in_switch_data(address, address + 1)
-		 or in_island(islands, address)
-		 else dead if unentered(address) is not None
-		 else wide if code(address) in tested else live).append(address)
-	if data:
-		print(f"verify: LEFT -- {len(data):,} VEX instruction(s) that are "
-		      f"the bytes of a table or a constant, first 0x{data[0]:x}")
-	if wide:
-		print(f"verify: LEFT -- {len(wide):,} VEX instruction(s) in "
-		      f"functions that hold AVX-512 or VEX newer than AVX2, first 0x{wide[0]:x}")
-	if dead:
-		print(f"verify: LEFT -- {len(dead):,} VEX instruction(s) in code "
-		      f"nothing in the image refers to, first 0x{dead[0]:x}")
+	def sort(addresses, what):
+		"""Say where those are that cannot matter, and return the rest."""
+		data, dead, wide, live = [], [], [], []
+		for address in sorted(addresses):
+			(data if in_switch_data(address, address + 1)
+			 or in_island(islands, address)
+			 else dead if unentered(address) is not None
+			 else wide if code(address) in tested else live).append(address)
+		for found, where in (
+				(data, "that are the bytes of a table or a constant"),
+				(wide, "in functions that hold AVX-512 or VEX newer than "
+				       "AVX2"),
+				(dead, "in code nothing in the image refers to")):
+			if found:
+				print(f"verify: LEFT -- {len(found):,} {what} {where}, "
+				      f"first 0x{found[0]:x}")
+		return live
+
+	for mnemonic, places in sorted(dict(integers).items()):
+		live = sort(places, mnemonic)
+		if live:
+			print(f"verify: LEFT -- {len(live):,} {mnemonic}, which "
+			      f"{scalar.LEFT_ALONE[mnemonic]}, first 0x{live[0]:x}")
+	live = sort(addresses, "VEX instruction(s)")
 	if live:
 		shown = ", ".join(f"0x{one:x}" for one in live[:6])
 		tests = ("" if scalar.CLAIM
@@ -24546,7 +24558,7 @@ def verify(original, patched, listing=None):
 	else:
 		problems += isa_guard.check(original, patched, listing)
 
-	integers_before, integers_after = Counter(), Counter()
+	integers_before, integers_after, integers_left = Counter(), Counter(), {}
 	before_bounds, before_vex, before_bad = inplace.disassemble(
 		original, integers=integers_before)
 	# **A record begin a window covers is not a boundary any more**, and
@@ -24561,7 +24573,7 @@ def verify(original, patched, listing=None):
 		print(f"verify: {len(buried):,} .pdata start(s) lie inside a placed "
 		      f"window's jump, and the patched image is decoded past them")
 	after_bounds, after_vex, after_bad = inplace.disassemble(
-		patched, skip=buried, integers=integers_after)
+		patched, skip=buried, integers=integers_after, places=integers_left)
 	# An image with no VEX at all is a share of nothing, not a division by
 	# zero: libxess.dll, shipped beside Starfield, has none. Finding 387.
 	removed = len(before_vex) - len(after_vex)
@@ -24604,7 +24616,7 @@ def verify(original, patched, listing=None):
 	signs_in_image = SIGN_POOL
 	patch_rows, candidates, _stats, _skipped, declined_rows, home = collect(
 		original, listing, context)
-	report_left(after_vex, context[0])
+	report_left(after_vex, context[0], integers_left)
 	if SWITCH_UNREAD:
 		print(f"verify: UNREAD -- {len(SWITCH_UNREAD):,} jump(s) take an "
 		      f"offset from a table nobody found, so nothing kept the "
